@@ -19,12 +19,12 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (req, file, cb) => {
-  const allowed = ['.pdf', '.png', '.jpg', '.jpeg'];
+  const allowed = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.xlsx', '.xls', '.csv'];
   const ext = path.extname(file.originalname).toLowerCase();
   if (allowed.includes(ext)) {
     cb(null, true);
   } else {
-    cb(new Error('الملف غير مدعوم، يرجى رفع PDF أو صورة فقط (PNG/JPG)'), false);
+    cb(new Error('الملف غير مدعوم، يرجى رفع PDF أو صورة (PNG/JPG) أو ملف إكسل (XLSX/CSV)'), false);
   }
 };
 

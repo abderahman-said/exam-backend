@@ -10,6 +10,81 @@ const {
   getAIConfigStatus 
 } = require('../services/aiTutorService');
 
+function cleanPhone(phone) {
+  if (!phone) return '';
+  let cleaned = String(phone).replace(/[^0-9]/g, '');
+  if (cleaned.startsWith('20') && cleaned.length === 12) {
+    cleaned = '0' + cleaned.substring(2);
+  } else if (cleaned.startsWith('0020') && cleaned.length === 14) {
+    cleaned = '0' + cleaned.substring(4);
+  }
+  return cleaned;
+}
+
+// توليد جميع صيغ رقم الهاتف المحتملة لمطابقة تامة
+function getPhoneVariants(phone) {
+  if (!phone) return [];
+  const raw = String(phone).trim();
+  const digits = raw.replace(/[^0-9]/g, '');
+  let standard = digits;
+  if (digits.startsWith('20') && digits.length === 12) {
+    standard = '0' + digits.substring(2);
+  } else if (digits.startsWith('0020') && digits.length === 14) {
+    standard = '0' + digits.substring(4);
+  }
+  const variants = new Set([raw, digits, standard]);
+  if (standard.startsWith('0') && standard.length === 11) {
+    variants.add(standard.substring(1));
+    variants.add('20' + standard.substring(1));
+    variants.add('+20' + standard.substring(1));
+    variants.add('0020' + standard.substring(1));
+  }
+  return [...variants].filter(Boolean);
+}
+
+// Rate limiting & quota map for student AI interactions (Tutor Chat & Explanations)
+const studentAIRateLimits = new Map();
+
+function checkAndIncrementAIQuota(identifier, maxPerDay = 30) {
+  const now = Date.now();
+  const todayStr = new Date().toISOString().split('T')[0];
+  const record = studentAIRateLimits.get(identifier) || { count: 0, date: todayStr, lastRequest: 0 };
+
+  if (record.date !== todayStr) {
+    record.count = 0;
+    record.date = todayStr;
+  }
+
+  // فحص سرعة الإرسال (حد أدنى ثانيتين بين الطلبات)
+  if (now - record.lastRequest < 2000) {
+    return {
+      allowed: false,
+      reason: 'BURST_LIMIT',
+      message: 'يرجى الانتظار بضع ثوانٍ بين كل استفسار والآخر لتتمكن من القراءة والاستيعاب.',
+      remaining: Math.max(0, maxPerDay - record.count)
+    };
+  }
+
+  // فحص الحصة اليومية
+  if (record.count >= maxPerDay) {
+    return {
+      allowed: false,
+      reason: 'DAILY_QUOTA_EXCEEDED',
+      message: `لقد استهلكت رصيدك اليومي المتاح (${maxPerDay} استفسار ذكي يومياً). يتجدد الرصيد غداً تلقائياً لضمان استقرار الخدمة لجميع زملائك.`,
+      remaining: 0
+    };
+  }
+
+  record.count += 1;
+  record.lastRequest = now;
+  studentAIRateLimits.set(identifier, record);
+
+  return {
+    allowed: true,
+    remaining: maxPerDay - record.count
+  };
+}
+
 // تسجيل دخول الطالب بحسابه الخاص
 exports.studentLogin = async (req, res) => {
   try {
@@ -18,13 +93,15 @@ exports.studentLogin = async (req, res) => {
       return res.status(400).json({ error: 'يرجى إدخال رقم الهاتف المسجل' });
     }
 
+    const searchPhones = getPhoneVariants(phone);
+
     // البحث عن الطالب برقم الهاتف أو رقم ولي الأمر
     const student = await prisma.student.findFirst({
       where: {
         OR: [
-          { phone },
-          { studentPhone: phone },
-          { parentPhone: phone }
+          { phone: { in: searchPhones } },
+          { studentPhone: { in: searchPhones } },
+          { parentPhone: { in: searchPhones } }
         ]
       },
       include: {
@@ -80,7 +157,16 @@ exports.getStudentDashboard = async (req, res) => {
         group: {
           include: {
             teacher: {
-              select: { name: true, centerName: true, phone: true }
+              select: { 
+                id: true,
+                name: true, 
+                centerName: true, 
+                phone: true,
+                vodafoneCash: true,
+                instapayHandle: true,
+                paymentInstructions: true,
+                pricePerStudent: true
+              }
             },
             exams: {
               include: {
@@ -123,7 +209,16 @@ exports.getStudentDashboard = async (req, res) => {
         group: {
           include: {
             teacher: {
-              select: { name: true, centerName: true, phone: true }
+              select: { 
+                id: true,
+                name: true, 
+                centerName: true, 
+                phone: true,
+                vodafoneCash: true,
+                instapayHandle: true,
+                paymentInstructions: true,
+                pricePerStudent: true
+              }
             },
             exams: {
               include: {
@@ -151,18 +246,39 @@ exports.getStudentDashboard = async (req, res) => {
       }
     });
 
-    // جلب كل محاولات الطالب المباشرة (عبر studentId أو رقم ولي الأمر أو الاسم)
+    // تجميع كافة أرقام هواتف الطالب وصيغها الشائعة (+20, 010, إلخ)
+    const allPhones = new Set();
+    [student.phone, student.parentPhone, student.studentPhone].forEach(p => {
+      getPhoneVariants(p).forEach(v => allPhones.add(v));
+    });
+    const phoneList = [...allPhones];
+
+    // ربط أي محاولات سابقة مجهولة الهوية بنفس رقم الهاتف أو الاسم بحساب الطالب أولاً
+    if (phoneList.length > 0 || student.name) {
+      await prisma.examAttempt.updateMany({
+        where: {
+          studentId: null,
+          OR: [
+            ...(phoneList.length > 0 ? [{ parentPhone: { in: phoneList } }] : []),
+            ...(student.name ? [{ studentName: { equals: student.name.trim(), mode: 'insensitive' } }] : [])
+          ]
+        },
+        data: {
+          studentId: student.id
+        }
+      });
+    }
+
+    // جلب كل محاولات الطالب المباشرة (عبر studentId أو أرقام الهواتف أو الاسم)
     const allStudentIds = matchingStudents.map(ms => ms.id);
-    const phoneConditions = [student.parentPhone];
-    if (student.studentPhone) phoneConditions.push(student.studentPhone);
-    if (student.phone) phoneConditions.push(student.phone);
+    if (!allStudentIds.includes(student.id)) allStudentIds.push(student.id);
 
     const allAttempts = await prisma.examAttempt.findMany({
       where: {
         OR: [
           { studentId: { in: allStudentIds } },
-          { parentPhone: { in: phoneConditions.filter(Boolean) } },
-          { studentName: student.name }
+          ...(phoneList.length > 0 ? [{ parentPhone: { in: phoneList } }] : []),
+          { studentName: { equals: student.name.trim(), mode: 'insensitive' } }
         ]
       },
       include: {
@@ -183,19 +299,6 @@ exports.getStudentDashboard = async (req, res) => {
       },
       orderBy: { startedAt: 'desc' }
     });
-
-    // ربط أي محاولات سابقة بنفس رقم الهاتف بحساب الطالب
-    if (phoneConditions.filter(Boolean).length > 0) {
-      await prisma.examAttempt.updateMany({
-        where: {
-          studentId: null,
-          parentPhone: { in: phoneConditions.filter(Boolean) }
-        },
-        data: {
-          studentId: student.id
-        }
-      });
-    }
 
     const completedExamIds = new Set(allAttempts.filter(a => a.isCompleted).map(a => a.examId));
     
@@ -323,6 +426,21 @@ exports.getStudentDashboard = async (req, res) => {
         const attemptSubject = detectSubject(attempt.exam, attempt.exam?.teacherId);
         attempt.answers.forEach(ans => {
           if (!ans.isCorrect && ans.question) {
+            let cleanQuestionText = ans.question.text;
+            let qType = 'MCQ';
+            let imageUrl = null;
+            let options = null;
+
+            if (cleanQuestionText && cleanQuestionText.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(cleanQuestionText);
+                cleanQuestionText = parsed.question || cleanQuestionText;
+                qType = parsed.type || 'MCQ';
+                imageUrl = parsed.imageUrl || parsed.diagramUrl || null;
+                options = parsed.options || null;
+              } catch (e) {}
+            }
+
             errorBank.push({
               id: ans.id,
               examId: attempt.examId,
@@ -330,17 +448,45 @@ exports.getStudentDashboard = async (req, res) => {
               subject: attemptSubject,
               teacherName: attempt.exam?.teacher?.name || 'المعلم',
               questionIndex: ans.question.questionIndex,
-              questionText: ans.question.text,
+              questionText: cleanQuestionText,
+              questionType: qType,
+              imageUrl,
+              options,
               studentAnswer: ans.answerGiven,
               correctAnswer: ans.question.correctAnswer,
               explanation: ans.question.explanation || 'راجع هذا المفهوم مع معلمك',
               degree: ans.question.degree,
+              degreeEarned: ans.degreeEarned || 0,
+              needsReview: ans.needsReview || false,
+              appealStatus: ans.appealStatus || 'NONE',
+              appealNote: ans.appealNote || null,
+              teacherFeedback: ans.teacherFeedback || null,
               submittedAt: attempt.submittedAt
             });
           }
         });
       }
     });
+
+    // تجهيز بيانات تحصيل مصاريف المعلمين للطلاب
+    const teachersPaymentMap = new Map();
+    matchingStudents.forEach(ms => {
+      const t = ms.group?.teacher;
+      if (t && !teachersPaymentMap.has(t.id)) {
+        teachersPaymentMap.set(t.id, {
+          teacherId: t.id,
+          teacherName: t.name,
+          centerName: t.centerName,
+          phone: t.phone,
+          subject: ms.group?.subject || 'مادة دراسية',
+          vodafoneCash: t.vodafoneCash || null,
+          instapayHandle: t.instapayHandle || null,
+          paymentInstructions: t.paymentInstructions || null,
+          pricePerStudent: t.pricePerStudent || null
+        });
+      }
+    });
+    const teachersPaymentInfo = Array.from(teachersPaymentMap.values());
 
     return res.json({
       student: {
@@ -350,8 +496,15 @@ exports.getStudentDashboard = async (req, res) => {
         subject: student.group.subject,
         teacherName: student.group.teacher.name,
         centerName: student.group.teacher.centerName,
-        enrolledGroups
+        enrolledGroups,
+        teacherPaymentInfo: teachersPaymentMap.get(student.group.teacherId) || {
+          vodafoneCash: student.group.teacher?.vodafoneCash || null,
+          instapayHandle: student.group.teacher?.instapayHandle || null,
+          paymentInstructions: student.group.teacher?.paymentInstructions || null,
+          pricePerStudent: student.group.teacher?.pricePerStudent || null
+        }
       },
+      teachersPaymentInfo,
       availableExams,
       completedExams,
       errorBank,
@@ -372,6 +525,11 @@ exports.getStudentDashboard = async (req, res) => {
 // شرح السؤال بالذكاء الاصطناعي (AI Tutor Explainer) - مدعوم بـ Google Gemini و OpenAI الحقيقي
 exports.aiExplainQuestion = async (req, res) => {
   try {
+    const quotaCheck = checkAndIncrementAIQuota(req.user?.id || req.ip, 35);
+    if (!quotaCheck.allowed) {
+      return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
+    }
+
     const { 
       questionIndex, 
       studentAnswer, 
@@ -456,6 +614,11 @@ exports.saveAIConfig = async (req, res) => {
 // ==========================================================
 exports.aiChat = async (req, res) => {
   try {
+    const quotaCheck = checkAndIncrementAIQuota(req.user?.id || req.ip, 35);
+    if (!quotaCheck.allowed) {
+      return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
+    }
+
     const { message, history = [], subject, contextQuestion } = req.body;
     if (!message || !message.trim()) {
       return res.status(400).json({ error: 'رسالة السؤال مطلوبة' });
@@ -487,11 +650,61 @@ exports.aiChat = async (req, res) => {
       reply: result.reply,
       provider: result.provider,
       isLiveAI: result.isLiveAI,
+      remainingQuota: quotaCheck.remaining,
       timestamp: new Date().toISOString()
     });
   } catch (err) {
     console.error('AI Chat Error:', err);
     return res.status(500).json({ error: 'تعذر التواصل مع المعلم الذكي حالياً، يرجى المحاولة بعد قليل.' });
+  }
+};
+
+// ==========================================================
+// تقديم طلب تظلم ومراجعة إجابة السؤال بواسطة المعلم
+// ==========================================================
+exports.submitAnswerAppeal = async (req, res) => {
+  try {
+    const { answerId } = req.params;
+    const { appealNote } = req.body;
+    const studentId = req.user.id;
+
+    const answer = await prisma.studentAnswer.findUnique({
+      where: { id: answerId },
+      include: {
+        attempt: {
+          include: { exam: true }
+        },
+        question: true
+      }
+    });
+
+    if (!answer) {
+      return res.status(404).json({ error: 'إجابة السؤال غير موجودة' });
+    }
+
+    if (answer.attempt.studentId && answer.attempt.studentId !== studentId) {
+      return res.status(403).json({ error: 'غير مصرح بطلب تظلم لهذه الإجابة' });
+    }
+
+    const updated = await prisma.studentAnswer.update({
+      where: { id: answerId },
+      data: {
+        needsReview: true,
+        reviewReason: 'طلب تظلم من الطالب',
+        appealStatus: 'PENDING',
+        appealNote: (appealNote || 'يرجى مراجعة إجابتي يا مستر').trim(),
+        appealRequestedAt: new Date()
+      }
+    });
+
+    return res.json({
+      success: true,
+      message: 'تم إرسال طلب المراجعة لمعلمك بنجاح! سيتم إشعارك فور اعتماد أو تعديل الدرجة 📩',
+      answer: updated
+    });
+  } catch (err) {
+    console.error('Submit answer appeal error:', err);
+    return res.status(500).json({ error: 'فشل إرسال طلب المراجعة' });
   }
 };
 

@@ -9,6 +9,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const sharp = require('sharp');
+const crypto = require('crypto');
 
 function cleanAndParseJSON(str) {
   let cleaned = str.trim();
@@ -334,6 +336,8 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
   const models = ['gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-3.8-flash'];
   let lastError = null;
 
+  const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+
   for (const model of models) {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
@@ -345,7 +349,7 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
               {
                 inlineData: {
                   mimeType: imageMimeType,
-                  data: imageBase64
+                  data: rawBase64
                 }
               }
             ]
@@ -397,12 +401,22 @@ async function gradeEssayWithVision({
   const apiKey = process.env.GEMINI_API_KEY;
   const numMaxDegree = parseFloat(maxDegree) || 5;
 
-  const prompt = `أنت مصحح ومعلم خبير أول في الثانوية العامة المصرية لمنصة "كَنترول (Kontrol)".
-مهمتك:
-1. فحص صورة إجابة الطالب المرفقة وقراءة النص المكتوب بخط يده باللغة العربية بدقة (Handwriting OCR).
-2. مقارنة إجابة الطالب بالإجابة النموذجية ومعايير التوزيع المحددة من قِبل المعلم.
-3. تقدير الدرجة المستحقة من الدرجة الكلية (${numMaxDegree}) بكل عدالة ودقة علمية مع إعطاء درجات جزئية للأفكار الصحيحة.
-4. استخراج نقاط القوة والنقاط الناقصة وتقديم توجيه تربوي مشجع ومحدد.
+  const prompt = `أنت مصحح ومعلم خبير أول في مناهج الثانوية العامة المصرية لمنصة "كَنترول (Kontrol)".
+مهمتك الأساسية هي "التحليل الدلالي والمفاهيمي العميق" لصورة إجابة الطالب المرفقة بخط يده ومقارنتها بالإجابة النموذجية المعتمدة:
+
+القواعد الجوهرية للتحليل الدلالي الصارم (Semantic vs Lexical Discrimination):
+1. [نفس المعنى مع اختلاف النص - Semantic Equivalence]:
+   إذا صاغ الطالب خطوات الحل أو المفهوم بأسلوبه الخاص، أو استخدم مرادفات لغوية أو رموزاً أو تعبيرات فيزيائية/علمية مكافئة (مثال: "فرق الجهد يظل ثابتاً" = "لا يتغير الجهد" = "الجهد متساوي"، أو "تزداد المقاومة بنقصان المساحة" = "تناسب عكسي بين المقاومة ومساحة المقطع"):
+   -> تُعتبر الإجابة صحيحة تماماً وتُمنح الدرجة كاملة (${numMaxDegree}). لا يُشترط الحفظ الحرفي لألفاظ النموذج، بل يُشجع الطالب على الفهم.
+
+2. [كشف التمويه والتشابه اللفظي الخادع - False Lexical Overlap / Keyword Trap]:
+   احذر بشدة من الإجابات التي تقتبس أو تكرر نفس كلمات السؤال أو النموذج لتبدو صحيحة شكلياً، ولكن المعنى العلمي مقلوب أو خاطئ (مثال: قال "تزداد المقاومة بزيادة مساحة المقطع" - هنا تطابقت 90% من الكلمات لكن العلاقة الفيزيائية معكوسة؛ أو قال "ينعدم" بدل "يثبت"؛ أو خلط بين السبب والنتيجة؛ أو رص مصطلحات صحيحة في سياق غير علمي):
+   -> يجب كشف هذا التمويه اللفظي فوراً، وتُصنف الإجابة بأنها خاطئة (Score = 0 أو خصم مناسب)، ولا تنخدع بمجرد وجود الكلمات المشتركة. بيّن المغالطة بوضوح في missedPoints.
+
+3. [الدرجات الجزئية ومسائل الخطوات]:
+   - القانون والمبدأ العلمي السليم: يُمنح درجته حتى لو حدث خطأ حسابي في الناتج النهائي.
+   - التعويض والخطوات المنطقية: يحاسب الطالب على موضع الخطأ فقط ولا يفقد كامل الدرجة.
+   - النواتج النهائية ووحدات القياس: خصم جزئي بسيط عند إهمال الوحدة.
 
 بيانات السؤال:
 - المادة الدراسية: ${subject}
@@ -417,17 +431,17 @@ async function gradeEssayWithVision({
   "score": 4.5,
   "maxDegree": ${numMaxDegree},
   "percentage": 90,
-  "verdict": "إجابة نموذجية وممتازة / إجابة جيدة جداً مع ملاحظات بسيطة / إجابة متوسطة تحتاج تدقيق / إجابة غير موفقة",
+  "verdict": "إجابة صحيحة دلالياً ومطابقة للمفهوم / إجابة نموذجية / تشابه لفظي خادع لكن المعنى العلمي غير سليم أو مقلوب / إجابة غير موفقة",
+  "semanticVerdict": "EQUIVALENT_MEANING أو SUPERFICIAL_KEYWORD_TRICK أو EXACT_MATCH أو INCORRECT",
   "isCorrect": true,
   "strengths": [
-    "أجاد الطالب في توضيح المفهوم العلمي",
-    "الاستدلال بالقانون الرياضي السليم"
+    "أجاد الطالب في توضيح المفهوم العلمي وتطبيقه بأسلوب سليم"
   ],
   "missedPoints": [
-    "لم يذكر الشرط اللازم لحدوث الظاهرة"
+    "تحديد أي خلل مفاهيمي أو لفظي بدقة"
   ],
-  "constructiveFeedback": "عاش يا بطل، إجابتك قوية ومفهومة! ركز في المرات القادمة على توضيح الشروط والوحدات لتضمن الدرجة النهائية كاملة.",
-  "teacherNotes": "الطالب متمكن من الفكرة الرئيسية، يحتاج فقط لتنظيم الخطوات في نقاط محددة."
+  "constructiveFeedback": "توجيه تربوي دقيق يشرح للطالب لماذا اعتُبرت إجابته صحيحة بالرغم من اختلاف اللفظ، أو أين يكمن الخلل في فهمه",
+  "teacherNotes": "ملاحظة توضح للمعلم هل أسلوب الطالب سليم ومكافئ، أم أنه تشابه لفظي خادع"
 }`;
 
   if (apiKey && imageBase64) {
@@ -463,6 +477,342 @@ async function gradeEssayWithVision({
     constructiveFeedback: 'أحسنت يا بطل! إجابتك تدل على فهم طيب للموضوع. احرص على تعزيز إجابتك بالخطوات المنطقية لضمان الدرجة النهائية.',
     teacherNotes: 'الإجابة مقبولة علمياً وتستحق معظم الدرجة المقررة.',
     provider: 'محرك كَنترول الذكي للتقييم الأكاديمي',
+    isLiveAI: false
+  };
+}
+
+/**
+ * استخراج الأسئلة ونموذج الإجابة ومفتاح الحل أوتوماتيكياً من صورة ورقة الامتحان (AI Exam Digitizer)
+ * مع اقتطاع الرسومات البيانية والأشكال الهندسية تلقائياً لكل سؤال (Diagram Screenshot Extraction)
+ */
+async function extractQuestionsFromPaper({ imageBase64, imageMimeType = 'image/jpeg' }) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !imageBase64) {
+    throw new Error('مفتاح الذكاء الاصطناعي أو صورة ورقة الامتحان غير متوفرة');
+  }
+
+  const prompt = `أنت خبير فحص ورق امتحانات مصري معتمد لمنصة "كَنترول (Kontrol)".
+مهمتك:
+افحص صورة ورقة الامتحان المرفقة بدقة شديدة (OCR وتحليل تربوي)، واستخرج كل الأسئلة الواردة في الورقة بدون أي نقص، وصنف كل سؤال بنوعه الصحيح واستنتج الإجابة النموذجية المعتمدة وخطوات الحل والدرجة المقدرة.
+
+قاعدة ذهبية هامة جداً بخصوص الرسومات التوضيحية والأشكال الهندسية والبيانية (Diagrams & Geometry):
+إذا كان السؤال يعتمد على رسمة، شكل هندسي، مثلث، دائرة، رسم بياني، منحنى، أو رسم كروكي (مثل: "في الشكل المقابل"، أو رسمة توضيحية خاصة بالسؤال):
+1. ضع "hasDiagram": true
+2. حدد إحداثيات الصندوق المحيط بالرسمة فقط (Bounding Box) بدقة في مصفوفة من 4 أرقام صحيحة [ymin, xmin, ymax, xmax] حيث الإحداثيات نسبية من 0 إلى 1000 لكامل صورة ورقة الامتحان:
+   - ymin: بداية الصندوق من أعلى (0-1000)
+   - xmin: بداية الصندوق من اليسار (0-1000)
+   - ymax: نهاية الصندوق من أسفل (0-1000)
+   - xmax: نهاية الصندوق من اليمين (0-1000)
+   تأكد أن الصندوق يحيط بالرسمة الهندسية وبياناتها وأطوال أضلاعها وحروفها بدقة كافية لاقتطاعها بدون تضمين نص السؤال المكتوب.
+إذا لم يكن هناك رسمة أو شكل هندسي خاص بالسؤال، ضع "hasDiagram": false و "diagramBox": null.
+
+أنواع الأسئلة المدعومة:
+- "MCQ": اختيار من متعدد مع الخيارات (أ، ب، ج، د) والإجابة الصحيحة.
+- "FILL_BLANK": سؤال أكمل الفراغ أو ناتج حسابي مباشر أو تحليل مقادير.
+- "ESSAY": مسألة خطوات، برهان هندسي، أو سؤال مقالي يتطلب خطوات رياضية وتفسير.
+
+أجب بصيغة JSON حصرية دقيقة مطابقة للهيكل التالي فقط بدون أي markdown tags:
+{
+  "examTitle": "عنوان الامتحان المستخرج من رأس الورقة",
+  "subject": "المادة الدراسية",
+  "totalDegree": 15,
+  "questions": [
+    {
+      "type": "MCQ",
+      "text": "نص السؤال كاملاً مع المعادلات والرموز",
+      "hasDiagram": false,
+      "diagramBox": null,
+      "options": {
+        "أ": "الخيار أ",
+        "ب": "الخيار ب",
+        "ج": "الخيار ج",
+        "د": "الخيار د"
+      },
+      "correctAnswer": "أ أو ب أو ج أو د",
+      "steps": "خطوات الحل السريعة",
+      "degree": 1,
+      "explanation": "الشرح العلمي"
+    },
+    {
+      "type": "ESSAY",
+      "text": "في الشكل المقابل: أثبت أن المثلث DCH يطابق المثلث ABH",
+      "hasDiagram": true,
+      "diagramBox": [545, 95, 635, 310],
+      "options": null,
+      "correctAnswer": "الناتج النهائي أو حالة التطابق",
+      "steps": "خطوات البرهان والحل النموذجية بالتفصيل",
+      "degree": 2,
+      "explanation": "القانون أو النظرية المستخدمة"
+    }
+  ]
+}`;
+
+  const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+  const result = await callGeminiVisionAPI(apiKey, prompt, rawBase64, imageMimeType);
+
+  // اقتطاع سكرين شوت للرسومات البيانية والهندسية تلقائياً وحفظها
+  if (result && Array.isArray(result.questions)) {
+    try {
+      const imageBuffer = Buffer.from(rawBase64, 'base64');
+      const metadata = await sharp(imageBuffer).metadata();
+      const diagramsDir = path.join(__dirname, '../../uploads/diagrams');
+      if (!fs.existsSync(diagramsDir)) {
+        fs.mkdirSync(diagramsDir, { recursive: true });
+      }
+
+      for (let i = 0; i < result.questions.length; i++) {
+        const q = result.questions[i];
+        if (q.hasDiagram && Array.isArray(q.diagramBox) && q.diagramBox.length === 4) {
+          const [ymin, xmin, ymax, xmax] = q.diagramBox;
+          const padY = Math.round(metadata.height * 0.015);
+          const padX = Math.round(metadata.width * 0.015);
+
+          let top = Math.max(0, Math.round((ymin / 1000) * metadata.height) - padY);
+          let left = Math.max(0, Math.round((xmin / 1000) * metadata.width) - padX);
+          let bottom = Math.min(metadata.height, Math.round((ymax / 1000) * metadata.height) + padY);
+          let right = Math.min(metadata.width, Math.round((xmax / 1000) * metadata.width) + padX);
+
+          let width = Math.max(10, right - left);
+          let height = Math.max(10, bottom - top);
+
+          if (left + width > metadata.width) width = metadata.width - left;
+          if (top + height > metadata.height) height = metadata.height - top;
+
+          const filename = `diagram-${crypto.randomUUID()}.jpg`;
+          const filePath = path.join(diagramsDir, filename);
+
+          const croppedBuffer = await sharp(imageBuffer)
+            .extract({ left, top, width, height })
+            .jpeg({ quality: 90 })
+            .toBuffer();
+
+          fs.writeFileSync(filePath, croppedBuffer);
+
+          const diagramUrl = `/uploads/diagrams/${filename}`;
+          const base64Data = `data:image/jpeg;base64,${croppedBuffer.toString('base64')}`;
+          q.diagramUrl = diagramUrl;
+          q.imageUrl = diagramUrl;
+          q.diagramBase64 = base64Data;
+        }
+      }
+    } catch (cropErr) {
+      console.error('Error cropping question diagrams:', cropErr);
+    }
+  }
+
+  return result;
+}
+
+// دالة تنظيف وتطبيع النصوص العربية للتحليل الدلالي
+function normalizeArabicText(text) {
+  if (!text) return '';
+  return String(text)
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآا]/g, 'ا')
+    .replace(/[ة]/g, 'ه')
+    .replace(/[ى]/g, 'ي')
+    .replace(/[\u064B-\u065F\u0670]/g, '') // إزالة التشكيل
+    .replace(/[^\w\s\u0600-\u06FF]/g, '') // إزالة علامات الترقيم
+    .replace(/\s+/g, ' '); // توحيد المسافات
+}
+
+// محرك الفحص الدلالي الاحتياطي لكشف التناقض والمعاني المتطابقة
+function evaluateOfflineSemanticAnswer({ studentAnswer, modelAnswer, maxDegree = 1 }) {
+  const normStudent = normalizeArabicText(studentAnswer);
+  const normModel = normalizeArabicText(modelAnswer);
+
+  if (!normStudent) {
+    return {
+      score: 0,
+      isCorrect: false,
+      semanticVerdict: 'INCORRECT',
+      verdict: 'لم يقدم الطالب إجابة',
+      missedPoints: ['لم يتم تقديم أي صياغة للسؤال'],
+      constructiveFeedback: 'يرجى كتابة خطوات الحل أو صياغة الإجابة.'
+    };
+  }
+
+  // 1. كشف التناقض المباشر في العلاقات المعكوسة (False Lexical Overlap / Antonym Conflict)
+  const antonymPairs = [
+    ['طردي', 'عكسي'],
+    ['طرديا', 'عكسيا'],
+    ['يزداد', 'يقل'],
+    ['تزداد', 'تقل'],
+    ['زيادة', 'نقصان'],
+    ['زياده', 'نقص'],
+    ['موجب', 'سالب'],
+    ['موجبه', 'سالبه'],
+    ['اكبر', 'اصغر'],
+    ['اعلى', 'اقل'],
+    ['تزيد', 'تنقص'],
+    ['ثابت', 'متغير'],
+    ['يثبت', 'يتغير'],
+    ['ينعدم', 'يزداد'],
+    ['توصيل', 'عزل']
+  ];
+
+  for (const [w1, w2] of antonymPairs) {
+    const modelHasW1 = normModel.includes(w1);
+    const modelHasW2 = normModel.includes(w2);
+    const studentHasW1 = normStudent.includes(w1);
+    const studentHasW2 = normStudent.includes(w2);
+
+    if ((modelHasW1 && !modelHasW2 && studentHasW2 && !studentHasW1) ||
+        (modelHasW2 && !modelHasW1 && studentHasW1 && !studentHasW2)) {
+      return {
+        score: 0,
+        isCorrect: false,
+        semanticVerdict: 'SUPERFICIAL_KEYWORD_TRICK',
+        verdict: 'تشابه لفظي خادع ولكن المعنى العلمي مقلوب أو خاطئ',
+        missedPoints: [`تم استخدام لفظ يعكس المعنى العلمي المطلوب (${studentHasW1 ? w1 : w2} بدلاً من ${modelHasW1 ? w1 : w2})`],
+        constructiveFeedback: 'انتبه يا بطل: صياغتك تحتوي على كلمات من الدرس ولكنك عكست العلاقة العلمية تماماً. راجع المفهوم بحذر.',
+        teacherNotes: 'رصد المحرك تشابهاً لفظياً شكلياً مع خطأ في اتجاه المفهوم العلمي.'
+      };
+    }
+  }
+
+  // 2. فحص التطابق التام أو احتواء النص النموذجي
+  if (normStudent === normModel || normModel.includes(normStudent) || normStudent.includes(normModel)) {
+    return {
+      score: maxDegree,
+      isCorrect: true,
+      semanticVerdict: 'EXACT_MATCH',
+      verdict: 'إجابة نموذجية ومطابقة علمياً',
+      missedPoints: [],
+      constructiveFeedback: 'ممتاز! إجابة علمية دقيقة ومطابقة لنموذج الإجابة.',
+      teacherNotes: 'إجابة متطابقة مع نموذج المعلم.'
+    };
+  }
+
+  // 3. فحص التوافق الدلالي للألفاظ المشتركة الخالية من التناقض
+  const stemArabic = (w) => (w.startsWith('ال') && w.length > 4 ? w.slice(2) : w);
+  const modelTokens = normModel.split(/\s+/).filter(w => w.length > 2);
+  const studentTokens = normStudent.split(/\s+/).filter(w => w.length > 2);
+  const modelStems = modelTokens.map(stemArabic);
+  const studentStems = studentTokens.map(stemArabic);
+  const common = studentStems.filter(t => modelStems.includes(t));
+  
+  const studentCoverage = studentStems.length > 0 ? (common.length / studentStems.length) : 0;
+  const modelCoverage = modelStems.length > 0 ? (common.length / modelStems.length) : 0;
+  const overlapRatio = Math.max(studentCoverage, modelCoverage);
+
+  if (common.length >= 2 && (overlapRatio >= 0.4 || studentCoverage >= 0.5)) {
+    return {
+      score: Math.round(maxDegree * 0.9 * 10) / 10,
+      isCorrect: true,
+      semanticVerdict: 'EQUIVALENT_MEANING',
+      verdict: 'إجابة صحيحة دلالياً بأسلوب الطالب',
+      missedPoints: [],
+      constructiveFeedback: 'أحسنت! استيعابك للمفهوم سليم وصياغتك البديلة تعبر عن نفس المعنى العلمي المطلوب بدقة.',
+      teacherNotes: 'إجابة تعبر عن نفس المعنى بصياغة مختلفة.'
+    };
+  }
+
+  return {
+    score: 0,
+    isCorrect: false,
+    semanticVerdict: 'INCORRECT',
+    verdict: 'إجابة غير دقيقة أو ناقصة',
+    missedPoints: ['لم تذكر المفاهيم الأساسية المطلوبة في السؤال'],
+    constructiveFeedback: 'الإجابة المكتوبة لا تعبر عن المفهوم العلمي السليم. يرجى مراجعة الدرس.',
+    teacherNotes: 'إجابة غير مكتملة أو بعيدة عن المعنى.'
+  };
+}
+
+/**
+ * تصحيح ومراجعة الإجابة المقالية أو سؤال أكمل نصياً بالذكاء الاصطناعي مع التمييز الدلالي الصارم
+ */
+async function gradeTextAnswer({
+  questionText,
+  modelAnswer,
+  studentAnswer,
+  maxDegree = 5,
+  subject = 'عام',
+  studentName = ''
+}) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const numMaxDegree = parseFloat(maxDegree) || 5;
+
+  const prompt = `أنت مصحح ومعلم أول خبير في مناهج الثانوية العامة المصرية لمنصة "كَنترول (Kontrol)".
+مهمتك الرئيسية هي "التقييم الدلالي والمفاهيمي الذكي الصارم" لإجابة الطالب ومقارنتها بالإجابة النموذجية المعتمدة:
+
+القواعد الجوهرية للتحليل والتمييز الدلالي (Semantic vs Lexical Discrimination):
+1. [نفس المعنى مع اختلاف النص - Semantic Equivalence]:
+   - إذا صاغ الطالب الإجابة أو خطوات الحل بأسلوبه الخاص، أو استخدم مرادفات لغوية أو مصطلحات فيزيائية/علمية بديلة مكافئة (مثال: "فرق الجهد يظل ثابتاً" = "لا يتغير الجهد" = "الجهد متساوي"، أو "تزداد المقاومة بنقصان المساحة" = "تناسب عكسي بين المقاومة ومساحة المقطع"):
+     -> تُعتبر الإجابة صحيحة تماماً وتُمنح الدرجة كاملة (${numMaxDegree}). لا يُشترط الحفظ الحرفي لألفاظ المعلم، بل يُشجع الطالب على الفهم وإعمال العقل.
+
+2. [كشف التمويه والتشابه اللفظي الخادع - False Lexical Overlap / Keyword Trap]:
+   - احذر بشدة من الإجابات التي تقتبس أو تكرر نفس كلمات السؤال أو النموذج لتبدو صحيحة شكلياً، ولكن المعنى العلمي مقلوب أو خاطئ (مثال: قال "تزداد المقاومة بزيادة مساحة المقطع" - هنا تطابقت 90% من الكلمات لكن العلاقة الفيزيائية معكوسة؛ أو قال "ينعدم" بدل "يثبت"؛ أو خلط بين السبب والنتيجة؛ أو رص مصطلحات صحيحة في سياق غير علمي):
+     -> يجب كشف هذا التمويه اللفظي فوراً، وتُصنف الإجابة بأنها خاطئة (Score = 0 أو خصم مناسب)، ولا تنخدع بمجرد وجود الكلمات المشتركة. بيّن المغالطة بوضوح في missedPoints.
+
+3. [الدرجات الجزئية ومسائل الخطوات]:
+   - يُمنح الطالب درجات جزئية للأفكار والقوانين والتعويضات السليمة، ولا يخسر درجة المسألة كاملة لخطأ في خطوة تالية أو في وحدة قياس.
+
+بيانات السؤال:
+- المادة الدراسية: ${subject}
+- اسم الطالب: ${studentName || 'طالب متميز'}
+- نص السؤال: "${questionText || 'السؤال'}"
+- الإجابة النموذجية: "${modelAnswer || 'إجابة نموذجية شاملة'}"
+- إجابة الطالب المكتوبة: "${studentAnswer || 'لا توجد إجابة'}"
+- الدرجة الكلية للسؤال: ${numMaxDegree}
+
+يجب أن ترد بصيغة JSON حصرية ودقيقة مطابقة للهيكل التالي فقط:
+{
+  "extractedText": "${String(studentAnswer || '').replace(/"/g, '\\"')}",
+  "score": 4.5,
+  "maxDegree": ${numMaxDegree},
+  "percentage": 90,
+  "verdict": "إجابة صحيحة دلالياً ومطابقة للمفهوم / إجابة نموذجية / تشابه لفظي خادع لكن المعنى العلمي غير سليم أو مقلوب / إجابة غير موفقة",
+  "semanticVerdict": "EQUIVALENT_MEANING أو SUPERFICIAL_KEYWORD_TRICK أو EXACT_MATCH أو INCORRECT",
+  "isCorrect": true,
+  "strengths": [
+    "الاستيعاب الدقيق للمفهوم العلمي والتعبير عنه بأسلوب سليم"
+  ],
+  "missedPoints": [
+    "تحديد أي خلل مفاهيمي أو لفظي بدقة"
+  ],
+  "constructiveFeedback": "توجيه تربوي دقيق يشرح للطالب لماذا اعتُبرت إجابته صحيحة بالرغم من اختلاف اللفظ، أو أين يكمن الخلل في فهمه",
+  "teacherNotes": "ملاحظة توضح للمعلم هل أسلوب الطالب سليم ومكافئ، أم أنه تشابه لفظي خادع"
+}`;
+
+  if (apiKey) {
+    try {
+      const result = await callGeminiAPI(apiKey, prompt);
+      const calculatedScore = Math.min(numMaxDegree, Math.max(0, parseFloat(result.score) || 0));
+      return {
+        ...result,
+        score: calculatedScore,
+        maxDegree: numMaxDegree,
+        percentage: Math.round((calculatedScore / numMaxDegree) * 100),
+        provider: 'Google Gemini AI (فحص دلالي ومفاهيمي متقدم)',
+        isLiveAI: true
+      };
+    } catch (err) {
+      console.warn('Gemini text grading failed, falling back:', err.message);
+    }
+  }
+
+  // محرك الفحص الدلالي الاحتياطي
+  const offlineEval = evaluateOfflineSemanticAnswer({
+    studentAnswer,
+    modelAnswer,
+    maxDegree: numMaxDegree
+  });
+
+  return {
+    extractedText: studentAnswer || '',
+    score: offlineEval.score,
+    maxDegree: numMaxDegree,
+    percentage: Math.round((offlineEval.score / numMaxDegree) * 100),
+    verdict: offlineEval.verdict,
+    semanticVerdict: offlineEval.semanticVerdict,
+    isCorrect: offlineEval.isCorrect,
+    strengths: offlineEval.isCorrect ? ['تطابق المفهوم العلمي السليم'] : [],
+    missedPoints: offlineEval.missedPoints || [],
+    constructiveFeedback: offlineEval.constructiveFeedback,
+    teacherNotes: offlineEval.teacherNotes || 'تم التقييم بواسطة محرك كَنترول للفحص الدلالي.',
+    provider: 'محرك كَنترول الدلالي الذكي',
     isLiveAI: false
   };
 }
@@ -575,9 +925,132 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
   };
 }
 
+/**
+ * فحص وتصحيح ورقة البابل شيت بالكاميرا بالذكاء الاصطناعي (Optical Mark Recognition - OMR)
+ * يقرأ تظليلات الدوائر (أ، ب، ج، د) واسم الطالب المكتوب بخط اليد بدقة بصرية
+ */
+async function recognizeBubbleSheetWithVision({
+  imageBase64,
+  imageMimeType = 'image/jpeg',
+  questionsCount = 10,
+  modelCode = 'A'
+}) {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (apiKey && imageBase64) {
+    try {
+      const prompt = `أنت خبير فحص ومصحح بصري آلي دقيق لأوراق البابل شيت (Optical Mark Recognition - OMR) المعتمد لمنظومة "كَنترول".
+مهمتك:
+افحص صورة ورقة البابل شيت المرفقة بدقة بصرية متناهية:
+1. اقرأ اسم الطالب ورقم الهاتف أو رقم الجلوس المكتوب بخط اليد باللغة العربية في رأس الورقة بدقة OCR.
+2. تفحص شبكة دوائر التظليل للأسئلة من رقم 1 إلى ${questionsCount}.
+3. لكل سؤال، حدد أي دائرة مظللة بالكامل أو جزئياً بالقلم (أ، ب، ج، د):
+   - إذا كان الطالب قد ظلل حرفاً واضحاً، ضعه: "أ" أو "ب" أو "ج" أو "د".
+   - إذا كانت الدوائر فارغة بدون أي تظليل لهذا السؤال، ضع: "".
+   - إذا ظلل الطالب أكثر من دائرة لنفس السؤال، ضع الدائرة الأغمق.
+4. حدد رمز نموذج الامتحان المكتوب أو المظلل (أ أو ب أو ج أو د) إن وجد.
+
+أجب بصيغة JSON حصرية دقيقة مطابقة للهيكل التالي فقط بدون أي markdown tags:
+{
+  "studentName": "اسم الطالب المقروء من خط اليد أو فارغ",
+  "phone": "رقم الهاتف المقروء إن وجد أو فارغ",
+  "detectedModel": "A أو B أو C أو D",
+  "answers": [
+    "أ", "ب", "ج"
+  ],
+  "confidence": 95,
+  "notes": "ملاحظات جودة الصورة والتظليل"
+}`;
+
+      const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      const result = await callGeminiVisionAPI(apiKey, prompt, rawBase64, imageMimeType);
+
+      if (result && Array.isArray(result.answers)) {
+        return {
+          studentName: result.studentName || '',
+          phone: result.phone || '',
+          detectedModel: result.detectedModel || modelCode,
+          answers: result.answers.map(a => String(a || '').trim()),
+          confidence: result.confidence || 90,
+          isLiveAI: true
+        };
+      }
+    } catch (err) {
+      console.error('Gemini OMR Recognition failed, falling back:', err);
+    }
+  }
+
+  // محرك احتياطي عند عدم توفر مفتاح أو صورة غير مقروءة
+  const defaultAnswers = [];
+  for (let i = 0; i < questionsCount; i++) {
+    defaultAnswers.push('');
+  }
+
+  return {
+    studentName: '',
+    phone: '',
+    detectedModel: modelCode,
+    answers: defaultAnswers,
+    confidence: 60,
+    isLiveAI: false
+  };
+}
+
+/**
+ * استخراج قائمة الطلاب وأرقام أولياء الأمور من صورة كشف حضور أو كشف ورقي (AI Roster Digitizer)
+ */
+async function extractStudentsFromPaperImage({ imageBase64, imageMimeType = 'image/jpeg' }) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !imageBase64) {
+    throw new Error('مفتاح الذكاء الاصطناعي أو صورة الكشف غير متوفرة');
+  }
+
+  const prompt = `أنت مساعد أكاديمي مصري خبير لمنصة "كَنترول (Kontrol)".
+مهمتك:
+افحص صورة كشف الطلاب أو كشف الحضور الورقي المرفق (سواء كان مكتوباً بخط اليد أو مطبوعاً)، واستخرج قائمة الطلاب بدقة متناهية:
+1. استخرج اسم كل طالب بدقة كما هو مكتوب في الكشف.
+2. استخرج أرقام الهواتف المرفقة لكل طالب (عادة أرقام موبايل مصرية تبدأ بـ 010 أو 011 أو 012 أو 015 وتتكون من 11 رقماً).
+3. إذا وجد رقم واحد بجانب الاسم، ضعه في "parentPhone" (رقم ولي الأمر الأساسي للواتساب). إذا وجد رقم ثانٍ، ضعه في "studentPhone".
+4. إذا لم يوجد رقم هاتف واضح في السطر، اترك الحقل نصاً فارغاً "".
+5. رتب الأسماء كما هي في الكشف الورقي.
+
+أجب بصيغة JSON حصرية دقيقة فقط بدون أي نصوص تمهيدية أو علامات markdown:
+{
+  "students": [
+    {
+      "name": "اسم الطالب",
+      "parentPhone": "01012345678",
+      "studentPhone": ""
+    }
+  ],
+  "detectedCount": 5
+}`;
+
+  try {
+    const parsed = await callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType);
+    if (parsed && Array.isArray(parsed.students)) {
+      return {
+        success: true,
+        students: parsed.students.filter(s => s && s.name),
+        detectedCount: parsed.students.length
+      };
+    }
+    return { success: false, students: [], detectedCount: 0 };
+  } catch (err) {
+    console.error('extractStudentsFromPaperImage error:', err);
+    throw new Error('فشل استخراج بيانات الطلاب من صورة الكشف: ' + err.message);
+  }
+}
+
 module.exports = {
   generateAIExplanation,
   gradeEssayWithVision,
+  gradeTextAnswer,
+  evaluateOfflineSemanticAnswer,
+  extractQuestionsFromPaper,
+  extractStudentsFromPaperImage,
+  recognizeBubbleSheetWithVision,
+  callGeminiVisionAPI,
   chatWithAITutor,
   updateApiKeyConfig,
   getAIConfigStatus

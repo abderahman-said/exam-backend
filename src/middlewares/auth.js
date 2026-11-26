@@ -76,7 +76,8 @@ async function requireActiveTeacher(req, res, next) {
 
       next();
     } catch (err) {
-      next();
+      console.error('requireActiveTeacher error:', err);
+      return res.status(500).json({ error: 'تعذر التحقق من حالة اشتراك المعلم، يرجى المحاولة لاحقاً' });
     }
   });
 }

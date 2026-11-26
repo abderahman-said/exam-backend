@@ -24,22 +24,54 @@ exports.getTeacherSubscription = async (req, res) => {
     // إجمالي الطلاب المسجلين
     const activeStudentsCount = teacher.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
     
-    // نموذج العمل: اشتراك الطالب 50 ج.م شهرياً، والمنصة تأخذ نسبة 10% فقط (5 ج.م عن كل طالب)
-    const studentSubscriptionFee = teacher.pricePerStudent || 50.0; // 50 ج.م لكل طالب
-    const commissionRate = 0.10; // 10% نسبة المنصة
-    const platformCommissionPerStudent = studentSubscriptionFee * commissionRate; // 5 ج.م
+    // جلب إعدادات المنصة الرسمية (حسابات التحصيل ونسبة العمولة)
+    let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
+    if (!settings) {
+      settings = await prisma.systemSetting.create({
+        data: {
+          id: 'default',
+          instapayAccount: '',
+          vodafoneCashAccount: '',
+          commissionRate: 10.0
+        }
+      });
+    }
+
+    const commissionPercent = settings.commissionRate || 10.0;
+    const commissionRate = commissionPercent / 100.0;
+    const studentSubscriptionFee = teacher.pricePerStudent || 50.0; // اشتراك الطالب
+    const platformCommissionPerStudent = studentSubscriptionFee * commissionRate;
     
     // إجمالي دخل المعلم من الطلاب (100%)
     const totalStudentRevenue = activeStudentsCount * studentSubscriptionFee;
     
-    // نصيب المعلم الصافي (90%)
+    // نصيب المعلم الصافي
     const teacherNetRevenue = totalStudentRevenue * (1 - commissionRate);
     
-    // مستحقات المنصة الواجب سدادها (10%)
+    // مستحقات المنصة الواجب سدادها
     const platformDueEGP = activeStudentsCount * platformCommissionPerStudent;
 
     const studentLimit = teacher.studentLimit || 30;
     const availableStudentQuota = Math.max(0, studentLimit - activeStudentsCount);
+
+    // تجهيز قنوات السداد الرسمية للمنصة ديناميكياً من إعدادات الأدمن
+    const paymentOptions = [];
+    if (settings.instapayAccount) {
+      paymentOptions.push({
+        method: 'INSTAPAY',
+        label: 'انستاباي (InstaPay)',
+        account: settings.instapayAccount,
+        instructions: 'تحويل فوري بدون أي رسوم إضافية لحساب المنصة الرسمي'
+      });
+    }
+    if (settings.vodafoneCashAccount) {
+      paymentOptions.push({
+        method: 'VODAFONE_CASH',
+        label: 'فودافون كاش (Vodafone Cash)',
+        account: settings.vodafoneCashAccount,
+        instructions: 'تحويل كاش من أي محفظة إلكترونية بمصر (فودافون/أورنج/اتصالات/وي)'
+      });
+    }
 
     return res.json({
       subscription: {
@@ -49,27 +81,19 @@ exports.getTeacherSubscription = async (req, res) => {
         studentLimit,
         availableStudentQuota,
         studentSubscriptionFee,
-        commissionRate: 10, // 10%
+        commissionRate: commissionPercent,
         platformCommissionPerStudent,
         totalStudentRevenue,
         teacherNetRevenue,
         platformDueEGP,
-        // قنوات السداد المباشرة في مصر بدون بوابات دفع خارجية
-        paymentOptions: [
-          { 
-            method: 'INSTAPAY', 
-            label: 'انستاباي (InstaPay)', 
-            account: 'kontrol@instapay', 
-            instructions: 'تحويل فوري بدون أي رسوم إضافية لحساب انستاباي الخاص بالمنصة' 
-          },
-          { 
-            method: 'VODAFONE_CASH', 
-            label: 'فودافون كاش (Vodafone Cash)', 
-            account: '01099887766', 
-            instructions: 'تحويل كاش من أي محفظة إلكترونية بمصر (فودافون/أورنج/اتصالات/وي)' 
-          }
-        ],
-        invoices: teacher.payments
+        paymentOptions,
+        invoices: teacher.payments,
+        // حسابات المعلم الخاصة لاستلام مصاريفه من الطلاب
+        teacherCollection: {
+          vodafoneCash: teacher.vodafoneCash || '',
+          instapayHandle: teacher.instapayHandle || '',
+          paymentInstructions: teacher.paymentInstructions || ''
+        }
       }
     });
   } catch (err) {
@@ -78,7 +102,7 @@ exports.getTeacherSubscription = async (req, res) => {
   }
 };
 
-// تقديم إشعار تحويل عمولة المنصة لشحن رصيد طلاب إضافي عبر انستاباي أو فودافون كاش
+// تقديم إشعار تحويل عمولة المنصة لشحن رصيد طلاب إضافي (يدخل قيد المراجعة PENDING)
 exports.submitPayment = async (req, res) => {
   try {
     const { paymentMethod = 'INSTAPAY', transactionRef, studentCount = 30 } = req.body;
@@ -88,21 +112,23 @@ exports.submitPayment = async (req, res) => {
     }
 
     const teacher = await prisma.teacher.findUnique({
-      where: { id: req.user.id },
-      include: {
-        groups: {
-          include: { _count: { select: { students: true } } }
-        }
-      }
+      where: { id: req.user.id }
     });
+
+    if (!teacher) {
+      return res.status(404).json({ error: 'المعلم غير موجود' });
+    }
 
     const numStudents = Math.max(1, parseInt(studentCount) || 30);
     const studentSubscriptionFee = teacher.pricePerStudent || 50.0;
-    const commissionRate = 0.10; // 10% نسبة المنصة
+
+    let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
+    const commissionPercent = (settings && settings.commissionRate) || 10.0;
+    const commissionRate = commissionPercent / 100.0;
     const commissionPerStudent = studentSubscriptionFee * commissionRate;
     
     // قيمة عمولة المنصة المحولة لشحن هؤلاء الطلاب
-    const amount = numStudents * commissionPerStudent;
+    const amount = parseFloat((numStudents * commissionPerStudent).toFixed(2));
 
     const payment = await prisma.subscriptionPayment.create({
       data: {
@@ -112,36 +138,47 @@ exports.submitPayment = async (req, res) => {
         periodMonths: 1,
         paymentMethod: paymentMethod === 'VODAFONE_CASH' ? 'VODAFONE_CASH' : 'INSTAPAY',
         transactionRef: transactionRef.trim(),
-        status: 'APPROVED', // تفعيل تلقائي
-        approvedAt: new Date()
-      }
-    });
-
-    // زيادة رصيد سعة الطلاب المشحونة للمعلم
-    const currentLimit = teacher.studentLimit || 30;
-    const newLimit = currentLimit + numStudents;
-
-    // تمديد تاريخ الاشتراك
-    const currentExpiry = teacher.subscriptionExpiresAt ? new Date(teacher.subscriptionExpiresAt) : new Date();
-    const newExpiry = new Date(currentExpiry.setMonth(currentExpiry.getMonth() + 1));
-
-    await prisma.teacher.update({
-      where: { id: teacher.id },
-      data: {
-        studentLimit: newLimit,
-        subscriptionStatus: 'ACTIVE',
-        subscriptionExpiresAt: newExpiry
+        status: 'PENDING', // قيد المراجعة والاعتماد من صاحب المنصة
+        approvedAt: null
       }
     });
 
     return res.status(201).json({
-      message: `تم شحن رصيد ${numStudents} طالب بنجاح بإجمالي عمولة (${amount} ج.م)! سعتك الإجمالية الآن ${newLimit} طالب 🚀`,
+      message: `تم إرسال طلب الشحن بنجاح بإجمالي عمولة (${amount} ج.م)! الطلب الآن قيد المراجعة والتحقق بواسطة إدارة المنصة وسيتم تفعيل رصيدك فور اعتماد التحويل. ⏳`,
       payment,
-      studentLimit: newLimit
+      pending: true
     });
   } catch (err) {
     console.error('Submit payment error:', err);
     return res.status(500).json({ error: 'فشل تسجيل عملية الدفع' });
+  }
+};
+
+// تحديث حسابات التحصيل الخاصة بالمعلم لاستلام مستحقاته من الطلاب
+exports.updateTeacherCollection = async (req, res) => {
+  try {
+    const { vodafoneCash, instapayHandle, paymentInstructions } = req.body;
+
+    const teacher = await prisma.teacher.update({
+      where: { id: req.user.id },
+      data: {
+        vodafoneCash: vodafoneCash ? vodafoneCash.trim() : null,
+        instapayHandle: instapayHandle ? instapayHandle.trim() : null,
+        paymentInstructions: paymentInstructions ? paymentInstructions.trim() : null
+      }
+    });
+
+    return res.json({
+      message: 'تم حفظ بيانات استلام المدفوعات من طلابك بنجاح ✅',
+      teacherCollection: {
+        vodafoneCash: teacher.vodafoneCash || '',
+        instapayHandle: teacher.instapayHandle || '',
+        paymentInstructions: teacher.paymentInstructions || ''
+      }
+    });
+  } catch (err) {
+    console.error('Update teacher collection error:', err);
+    return res.status(500).json({ error: 'فشل حفظ بيانات الدفع للمعلم' });
   }
 };
 

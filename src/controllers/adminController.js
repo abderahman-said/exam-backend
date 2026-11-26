@@ -142,39 +142,115 @@ exports.getSubscriptionPayments = async (req, res) => {
   }
 };
 
-// اعتماد تحويل بنكي / محفظة لمعلم
+// اعتماد أو رفض تحويل بنكي / محفظة لمعلم
 exports.updatePaymentStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, adminNotes } = req.body;
 
     const payment = await prisma.subscriptionPayment.findUnique({ where: { id } });
     if (!payment) {
       return res.status(404).json({ error: 'طلب التحويل غير موجود' });
     }
 
-    const updatedPayment = await prisma.subscriptionPayment.update({
-      where: { id },
-      data: {
-        status,
-        approvedAt: status === 'APPROVED' ? new Date() : null
-      }
-    });
+    if (status === 'APPROVED' && payment.status !== 'APPROVED') {
+      const teacher = await prisma.teacher.findUnique({ where: { id: payment.teacherId } });
+      const currentLimit = teacher?.studentLimit || 30;
+      const additionalStudents = payment.studentCount || 0;
+      const newLimit = currentLimit + additionalStudents;
 
-    if (status === 'APPROVED') {
-      const now = new Date();
-      const newExpiry = new Date(now.setMonth(now.getMonth() + (payment.periodMonths || 1)));
-      await prisma.teacher.update({
-        where: { id: payment.teacherId },
+      const currentExpiry = teacher?.subscriptionExpiresAt ? new Date(teacher.subscriptionExpiresAt) : new Date();
+      const baseDate = currentExpiry > new Date() ? currentExpiry : new Date();
+      const newExpiry = new Date(baseDate.setMonth(baseDate.getMonth() + (payment.periodMonths || 1)));
+
+      const [updatedPayment] = await prisma.$transaction([
+        prisma.subscriptionPayment.update({
+          where: { id },
+          data: {
+            status: 'APPROVED',
+            approvedAt: new Date(),
+            adminNotes: adminNotes || null
+          }
+        }),
+        prisma.teacher.update({
+          where: { id: payment.teacherId },
+          data: {
+            studentLimit: newLimit,
+            subscriptionStatus: 'ACTIVE',
+            subscriptionExpiresAt: newExpiry
+          }
+        })
+      ]);
+
+      return res.json({ 
+        message: `تم اعتماد التحويل وتفعيل زيادة السعة (${additionalStudents} طالب) للمعلم بنجاح! السعة الإجمالية الآن: ${newLimit} طالب 🚀`, 
+        payment: updatedPayment 
+      });
+    } else {
+      const updatedPayment = await prisma.subscriptionPayment.update({
+        where: { id },
         data: {
-          subscriptionStatus: 'ACTIVE',
-          subscriptionExpiresAt: newExpiry
+          status,
+          adminNotes: adminNotes !== undefined ? adminNotes : payment.adminNotes
+        }
+      });
+      return res.json({ 
+        message: status === 'REJECTED' ? 'تم رفض طلب التحويل' : 'تم تحديث حالة التحويل بنجاح', 
+        payment: updatedPayment 
+      });
+    }
+  } catch (err) {
+    console.error('Update payment status error:', err);
+    return res.status(500).json({ error: 'فشل تحديث حالة التحويل' });
+  }
+};
+
+// جلب إعدادات المنصة الرسمية (حسابات التحصيل والعمولة)
+exports.getPlatformSettings = async (req, res) => {
+  try {
+    let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
+    if (!settings) {
+      settings = await prisma.systemSetting.create({
+        data: {
+          id: 'default',
+          instapayAccount: '',
+          vodafoneCashAccount: '',
+          commissionRate: 10.0
         }
       });
     }
-
-    return res.json({ message: 'تم تحديث حالة العمولة وتمديد حساب المعلم بنجاح', payment: updatedPayment });
+    return res.json({ settings });
   } catch (err) {
-    return res.status(500).json({ error: 'فشل تحديث حالة التحويل' });
+    console.error('Admin settings error:', err);
+    return res.status(500).json({ error: 'فشل جلب إعدادات المنصة' });
+  }
+};
+
+// تحديث إعدادات المنصة الرسمية من لوحة تحكم صاحب المشروع
+exports.updatePlatformSettings = async (req, res) => {
+  try {
+    const { instapayAccount, vodafoneCashAccount, commissionRate } = req.body;
+
+    const rate = commissionRate !== undefined ? parseFloat(commissionRate) : undefined;
+
+    const settings = await prisma.systemSetting.upsert({
+      where: { id: 'default' },
+      update: {
+        instapayAccount: instapayAccount !== undefined ? instapayAccount.trim() : undefined,
+        vodafoneCashAccount: vodafoneCashAccount !== undefined ? vodafoneCashAccount.trim() : undefined,
+        commissionRate: !isNaN(rate) && rate >= 0 ? rate : undefined
+      },
+      create: {
+        id: 'default',
+        instapayAccount: instapayAccount ? instapayAccount.trim() : '',
+        vodafoneCashAccount: vodafoneCashAccount ? vodafoneCashAccount.trim() : '',
+        commissionRate: !isNaN(rate) && rate >= 0 ? rate : 10.0
+      }
+    });
+
+    return res.json({ message: 'تم حفظ حسابات وإعدادات المنصة بنجاح ✅', settings });
+  } catch (err) {
+    console.error('Admin update settings error:', err);
+    return res.status(500).json({ error: 'فشل حفظ إعدادات المنصة' });
   }
 };

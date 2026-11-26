@@ -15,6 +15,14 @@ const studentRoutes = require('./routes/studentRoutes');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// حماية الخادم من التوقف عند انقطاع الاتصال المؤقت بقاعدة البيانات
+process.on('uncaughtException', (err) => {
+  console.error('⚠️ [Uncaught Exception Caught]:', err);
+});
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('⚠️ [Unhandled Rejection Caught]:', reason);
+});
+
 // Middlewares
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
@@ -158,6 +166,17 @@ async function seedDemoData() {
     console.error('Seed demo data error:', err);
   }
 }
+
+// Global error handling middleware
+app.use((err, req, res, next) => {
+  console.error(`[${new Date().toISOString()}] Error at ${req.method} ${req.originalUrl}:`, err);
+  if (res.headersSent) {
+    return next(err);
+  }
+  return res.status(err.status || 500).json({
+    error: err.message || 'حدث خطأ غير متوقع في خادم المنصة'
+  });
+});
 
 if (!process.env.VERCEL) {
   app.listen(PORT, async () => {

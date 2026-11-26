@@ -8,5 +8,6 @@ router.use(requireTeacher);
 router.get('/', subscriptionController.getTeacherSubscription);
 router.post('/pay', subscriptionController.submitPayment);
 router.put('/pricing', subscriptionController.updateTeacherPricing);
+router.put('/collection-settings', subscriptionController.updateTeacherCollection);
 
 module.exports = router;

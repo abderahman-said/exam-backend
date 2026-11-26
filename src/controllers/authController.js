@@ -3,17 +3,55 @@ const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
 const { JWT_SECRET } = require('../middlewares/auth');
 
+// دالة تنظيف وتوحيد أرقام الهواتف (تحويل الأرقام العربية، إزالة الرموز الاتجاهية، المسافات، والبادئات الدولية)
+function normalizePhone(input) {
+  if (input === null || input === undefined) return '';
+  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
+  let str = String(input)
+    .replace(/[٠-٩]/g, d => arabicDigits.indexOf(d))
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F]/g, '')
+    .trim()
+    .replace(/[\s\-\(\)]/g, '');
+
+  if (str.startsWith('+20')) str = '0' + str.slice(3);
+  else if (str.startsWith('0020')) str = '0' + str.slice(4);
+  else if (str.startsWith('20') && str.length === 12) str = '0' + str.slice(2);
+  else if (str.length === 10 && str.startsWith('1')) str = '0' + str;
+
+  return str;
+}
+
 // ==================== 1. المعلم والسنتر ====================
 exports.teacherRegister = async (req, res) => {
   try {
-    const { name, phone, password, centerName } = req.body;
-    if (!name || !phone || !password) {
+    const rawName = req.body?.name;
+    const rawPhone = req.body?.phone;
+    const rawPassword = req.body?.password;
+    const centerName = req.body?.centerName || '';
+
+    if (!rawName || !rawPhone || !rawPassword) {
       return res.status(400).json({ error: 'يرجى إدخال الاسم ورقم الموبايل وكلمة المرور' });
     }
 
-    const existing = await prisma.teacher.findUnique({ where: { phone } });
+    const name = String(rawName).trim();
+    const phone = normalizePhone(rawPhone);
+    const password = String(rawPassword).trim();
+
+    if (!phone || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال رقم هاتف وكلمة مرور صالحين' });
+    }
+
+    const existing = await prisma.teacher.findFirst({
+      where: {
+        OR: [
+          { phone },
+          { phone: { contains: phone } }
+        ]
+      }
+    });
+
     if (existing) {
-      return res.status(400).json({ error: 'رقم الموبايل مسجل مسبقاً، يرجى تسجيل الدخول' });
+      return res.status(400).json({ error: 'رقم الموبايل مسجل مسبقاً، يرجى تسجيل الدخول بدلاً من التسجيل' });
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
@@ -25,7 +63,7 @@ exports.teacherRegister = async (req, res) => {
         name,
         phone,
         passwordHash,
-        centerName: centerName || '',
+        centerName: String(centerName).trim(),
         role: 'TEACHER',
         subscriptionStatus: 'ACTIVE',
         subscriptionExpiresAt: oneMonthLater
@@ -45,25 +83,47 @@ exports.teacherRegister = async (req, res) => {
     });
   } catch (err) {
     console.error('Teacher register error:', err);
-    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل المعلم' });
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل المعلم: ' + (err.message || '') });
   }
 };
 
 exports.teacherLogin = async (req, res) => {
   try {
-    const { phone, password } = req.body;
-    if (!phone || !password) {
+    const rawPhone = req.body?.phone;
+    const rawPass = req.body?.password;
+
+    if (!rawPhone || rawPass === undefined || rawPass === null || rawPass === '') {
       return res.status(400).json({ error: 'يرجى إدخال رقم الموبايل وكلمة المرور' });
     }
 
-    const teacher = await prisma.teacher.findUnique({ where: { phone } });
-    if (!teacher) {
-      return res.status(400).json({ error: 'بيانات الدخول غير صحيحة' });
+    const phone = normalizePhone(rawPhone);
+    const password = String(rawPass).trim();
+
+    if (!phone || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال رقم الموبايل وكلمة المرور بشكل صحيح' });
     }
 
-    const isMatch = await bcrypt.compare(password, teacher.passwordHash);
+    // البحث عن المعلم بالرقم النظيف أو باحتواء الرقم
+    let teacher = await prisma.teacher.findFirst({
+      where: {
+        OR: [
+          { phone: phone },
+          { phone: { contains: phone } }
+        ]
+      }
+    });
+
+    if (!teacher) {
+      return res.status(400).json({ error: 'بيانات الدخول غير صحيحة، تأكد من رقم الموبايل أو أنشئ حساباً جديداً' });
+    }
+
+    if (!teacher.passwordHash) {
+      return res.status(400).json({ error: 'الحساب غير مهيأ بكلمة مرور، يرجى التواصل مع الدعم الفني' });
+    }
+
+    const isMatch = await bcrypt.compare(password, String(teacher.passwordHash));
     if (!isMatch) {
-      return res.status(400).json({ error: 'بيانات الدخول غير صحيحة' });
+      return res.status(400).json({ error: 'كلمة المرور غير صحيحة، يرجى التأكد والمحاولة مرة أخرى' });
     }
 
     const token = jwt.sign(
@@ -86,24 +146,28 @@ exports.teacherLogin = async (req, res) => {
     });
   } catch (err) {
     console.error('Teacher login error:', err);
-    return res.status(500).json({ error: 'حدث خطأ أثناء تسجيل دخول المعلم' });
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل دخول المعلم: ' + (err.message || '') });
   }
 };
 
 // ==================== 2. مدير المنصة (Super Admin) ====================
 exports.adminLogin = async (req, res) => {
   try {
-    const { email, password } = req.body;
-    if (!email || !password) {
+    const rawEmail = req.body?.email;
+    const rawPass = req.body?.password;
+    if (!rawEmail || rawPass === undefined || rawPass === null || rawPass === '') {
       return res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
     }
 
+    const email = String(rawEmail).trim().toLowerCase();
+    const password = String(rawPass).trim();
+
     const admin = await prisma.admin.findUnique({ where: { email } });
-    if (!admin) {
+    if (!admin || !admin.passwordHash) {
       return res.status(400).json({ error: 'بيانات دخول الأدمن غير صحيحة' });
     }
 
-    const isMatch = await bcrypt.compare(password, admin.passwordHash);
+    const isMatch = await bcrypt.compare(password, String(admin.passwordHash));
     if (!isMatch) {
       return res.status(400).json({ error: 'بيانات دخول الأدمن غير صحيحة' });
     }
@@ -121,24 +185,30 @@ exports.adminLogin = async (req, res) => {
     });
   } catch (err) {
     console.error('Admin login error:', err);
-    return res.status(500).json({ error: 'فشل تسجيل دخول الأدمن' });
+    return res.status(500).json({ error: 'فشل تسجيل دخول الأدمن: ' + (err.message || '') });
   }
 };
 
 // ==================== 3. حساب الطالب ====================
 exports.studentLogin = async (req, res) => {
   try {
-    const { phone, password } = req.body;
-    if (!phone) {
+    const rawPhone = req.body?.phone;
+    const rawPass = req.body?.password;
+    if (!rawPhone) {
       return res.status(400).json({ error: 'يرجى إدخال رقم الهاتف المسجل' });
     }
+
+    const phone = normalizePhone(rawPhone);
 
     const student = await prisma.student.findFirst({
       where: {
         OR: [
           { phone },
           { studentPhone: phone },
-          { parentPhone: phone }
+          { parentPhone: phone },
+          { phone: { contains: phone } },
+          { studentPhone: { contains: phone } },
+          { parentPhone: { contains: phone } }
         ]
       },
       include: {
@@ -154,8 +224,8 @@ exports.studentLogin = async (req, res) => {
       return res.status(404).json({ error: 'لم يتم العثور على طالب مسجل بهذا الرقم. تأكد من إضافتك بواسطة المعلم أولاً.' });
     }
 
-    if (password && student.passwordHash) {
-      const isMatch = await bcrypt.compare(password, student.passwordHash);
+    if (rawPass !== undefined && rawPass !== null && rawPass !== '' && student.passwordHash) {
+      const isMatch = await bcrypt.compare(String(rawPass).trim(), String(student.passwordHash));
       if (!isMatch) {
         return res.status(400).json({ error: 'كلمة المرور غير صحيحة' });
       }

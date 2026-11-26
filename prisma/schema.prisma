@@ -5,7 +5,7 @@ datasource db {
 
 generator client {
   provider      = "prisma-client-js"
-  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+  binaryTargets = ["native"]
 }
 
 // مدير النظام الرئيسي (Super Admin)
@@ -33,6 +33,11 @@ model Teacher {
   pricePerStudent      Float                 @default(45.0)    // السعر بالجنيه المصري لكل طالب
   studentLimit         Int                   @default(30)      // سعة الطلاب الحالية
   
+  // حسابات تحصيل المعلم المباشرة من الطلاب وأولياء الأمور
+  vodafoneCash         String?
+  instapayHandle       String?
+  paymentInstructions  String?
+
   groups               Group[]
   exams                Exam[]
   payments             SubscriptionPayment[]
@@ -48,11 +53,21 @@ model SubscriptionPayment {
   periodMonths   Int       @default(1)
   paymentMethod  String    // "INSTAPAY", "VODAFONE_CASH", "FAWRY", "CARD"
   transactionRef String?   // رقم التحويل أو إشعار فودافون كاش
-  status         String    @default("APPROVED") // "PENDING", "APPROVED", "REJECTED"
+  status         String    @default("PENDING") // "PENDING", "APPROVED", "REJECTED"
   approvedAt     DateTime?
+  adminNotes     String?   // ملاحظات الأدمن
   createdAt      DateTime  @default(now())
 
   teacher        Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+}
+
+// إعدادات النظام والمنصة العامة (حسابات تحصيل المنصة ونسبة العمولة)
+model SystemSetting {
+  id                  String   @id @default("default")
+  instapayAccount     String?  @default("")
+  vodafoneCashAccount String?  @default("")
+  commissionRate      Float    @default(10.0)
+  updatedAt           DateTime @updatedAt
 }
 
 // مجموعة دراسية (فصل أو سنتر تابع للمدرس)
@@ -77,6 +92,7 @@ model Student {
   studentPhone String?
   parentPhone  String        // رقم ولي الأمر للواتساب
   role         String        @default("STUDENT")
+  status       String        @default("APPROVED") // "APPROVED", "PENDING"
   
   group        Group         @relation(fields: [groupId], references: [id], onDelete: Cascade)
   attempts     ExamAttempt[]
@@ -158,12 +174,23 @@ model ExamAttempt {
 
 // إجابة الطالب على كل سؤال
 model StudentAnswer {
-  id           String      @id @default(uuid())
-  attemptId    String
-  questionId   String
-  answerGiven  String
-  isCorrect    Boolean     @default(false)
-  degreeEarned Float       @default(0)
+  id                String      @id @default(uuid())
+  attemptId         String
+  questionId        String
+  answerGiven       String
+  answerImageUrl    String?
+  aiFeedback        String?
+  teacherFeedback   String?
+  isCorrect         Boolean     @default(false)
+  degreeEarned      Float       @default(0)
+  
+  // حقول الحوكمة وطابور التدقيق الذكي والتظلمات
+  needsReview       Boolean     @default(false)
+  reviewReason      String?     // سبب التنبيه: "ثقة منخفضة", "تناقض دلالي", "طلب تظلم طالب"
+  appealStatus      String      @default("NONE") // "NONE", "PENDING", "APPROVED", "REJECTED"
+  appealNote        String?     // ملحوظة الطالب عند طلب المراجعة
+  appealRequestedAt DateTime?
+  appealResolvedAt  DateTime?
   
   attempt      ExamAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
   question     Question    @relation(fields: [questionId], references: [id], onDelete: Cascade)
