@@ -121,8 +121,7 @@ exports.createExam = async (req, res) => {
           steps: q.steps || q.modelAnswer || '',
           modelAnswer: q.modelAnswer || q.correctAnswer || '',
           explanation: q.explanation || '',
-          imageUrl: q.imageUrl || q.diagramUrl || null,
-          diagramUrl: q.diagramUrl || q.imageUrl || null
+          imageUrl: q.imageUrl || q.diagramUrl || null
         };
 
         const textPayload = JSON.stringify(payloadObj);
@@ -1150,6 +1149,10 @@ exports.aiGradeEssay = async (req, res) => {
 // ==========================================================
 exports.aiExtractQuestions = async (req, res) => {
   try {
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      return res.status(503).json({ error: 'خدمة استخراج الأسئلة غير مهيأة على الخادم. أضف GEMINI_API_KEY إلى إعدادات Vercel.' });
+    }
+
     let imageBase64 = req.body.imageBase64 || null;
     let imageMimeType = req.body.imageMimeType || 'image/jpeg';
 

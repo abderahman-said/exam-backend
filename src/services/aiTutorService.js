@@ -10,7 +10,6 @@
 const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
-const crypto = require('crypto');
 
 function cleanAndParseJSON(str) {
   let cleaned = str.trim();
@@ -550,15 +549,11 @@ async function extractQuestionsFromPaper({ imageBase64, imageMimeType = 'image/j
   const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
   const result = await callGeminiVisionAPI(apiKey, prompt, rawBase64, imageMimeType);
 
-  // اقتطاع سكرين شوت للرسومات البيانية والهندسية تلقائياً وحفظها
+  // قص الرسومات كبيانات مضمّنة لتفادي الاعتماد على قرص Vercel المؤقت.
   if (result && Array.isArray(result.questions)) {
     try {
       const imageBuffer = Buffer.from(rawBase64, 'base64');
       const metadata = await sharp(imageBuffer).metadata();
-      const diagramsDir = path.join(__dirname, '../../uploads/diagrams');
-      if (!fs.existsSync(diagramsDir)) {
-        fs.mkdirSync(diagramsDir, { recursive: true });
-      }
 
       for (let i = 0; i < result.questions.length; i++) {
         const q = result.questions[i];
@@ -578,21 +573,12 @@ async function extractQuestionsFromPaper({ imageBase64, imageMimeType = 'image/j
           if (left + width > metadata.width) width = metadata.width - left;
           if (top + height > metadata.height) height = metadata.height - top;
 
-          const filename = `diagram-${crypto.randomUUID()}.jpg`;
-          const filePath = path.join(diagramsDir, filename);
-
           const croppedBuffer = await sharp(imageBuffer)
             .extract({ left, top, width, height })
             .jpeg({ quality: 90 })
             .toBuffer();
 
-          fs.writeFileSync(filePath, croppedBuffer);
-
-          const diagramUrl = `/uploads/diagrams/${filename}`;
-          const base64Data = `data:image/jpeg;base64,${croppedBuffer.toString('base64')}`;
-          q.diagramUrl = diagramUrl;
-          q.imageUrl = diagramUrl;
-          q.diagramBase64 = base64Data;
+          q.diagramBase64 = `data:image/jpeg;base64,${croppedBuffer.toString('base64')}`;
         }
       }
     } catch (cropErr) {
