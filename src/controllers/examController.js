@@ -4,6 +4,13 @@ const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
 const { JWT_SECRET } = require('../middlewares/auth');
+const {
+  GENERAL_CODE_NAME,
+  isGeneralCode,
+  generateUniqueCode,
+  createGeneralCode,
+  ensureGeneralCode
+} = require('../utils/accessCodes');
 const { gradeEssayWithVision, gradeTextAnswer, extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
@@ -59,14 +66,11 @@ function getPhoneVariants(phone) {
   return [...variants].filter(Boolean);
 }
 
-// دالة توليد كود عشوائي للطلاب
-function generateShortCode(length = 6) {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let result = '';
-  for (let i = 0; i < length; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
+// ترتيب أكواد الامتحان بحيث يكون الكود العام أولاً (الواجهة تعرض accessCodes[0] للمدرس)
+async function withGeneralCodeFirst(exam) {
+  const general = await ensureGeneralCode(exam.id, exam.accessCodes);
+  const others = (exam.accessCodes || []).filter(c => c.id !== general.id);
+  return { ...exam, generalCode: general.code, accessCodes: [general, ...others] };
 }
 
 // إنشاء امتحان جديد
@@ -193,7 +197,7 @@ exports.createExam = async (req, res) => {
       // جلب طلاب المجموعة لتوليد أكواد لهم
       const students = await prisma.student.findMany({ where: { groupId: gid } });
       for (const st of students) {
-        let uniqueCode = generateShortCode();
+        const uniqueCode = await generateUniqueCode();
         await prisma.accessCode.create({
           data: {
             examId: exam.id,
@@ -205,14 +209,7 @@ exports.createExam = async (req, res) => {
     }
 
     // كود عام إضافي لمشاركة رابط مباشر للمجموعة
-    const generalCode = generateShortCode(6);
-    await prisma.accessCode.create({
-      data: {
-        examId: exam.id,
-        code: generalCode,
-        studentName: 'عام'
-      }
-    });
+    const { code: generalCode } = await createGeneralCode(exam.id);
 
     return res.status(201).json({
       message: 'تم إنشاء الامتحان ونشر المفتاح بنجاح',
@@ -236,13 +233,19 @@ exports.getTeacherExams = async (req, res) => {
         groups: {
           include: { group: true }
         },
+        accessCodes: true,
         _count: {
           select: { questions: true, attempts: true, accessCodes: true }
         }
       },
       orderBy: { createdAt: 'desc' }
     });
-    return res.json({ exams });
+    // نرسل الكود العام فقط في القائمة، فلا تظهر أكواد الطلاب الشخصية بالخطأ
+    const examsWithCode = await Promise.all(exams.map(async (exam) => {
+      const { accessCodes, ...rest } = await withGeneralCodeFirst(exam);
+      return { ...rest, accessCodes: [accessCodes[0]] };
+    }));
+    return res.json({ exams: examsWithCode });
   } catch (err) {
     return res.status(500).json({ error: 'فشل جلب قائمة الامتحانات' });
   }
@@ -393,7 +396,7 @@ exports.getExamDetails = async (req, res) => {
     });
 
     return res.json({
-      exam,
+      exam: await withGeneralCodeFirst(exam),
       models,
       triageQueue,
       examAnomalies,
@@ -456,63 +459,57 @@ exports.studentJoinExam = async (req, res) => {
       return res.status(400).json({ error: 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان' });
     }
 
-    // استخراج معرف الطالب المسجل (سواء من التوكن أو البودي أو المطابقة برقم الهاتف)
-    let studentId = req.body.studentId || null;
+    // تحديد الطالب: من توكن الدخول فقط (لا نثق في studentId القادم من الطلب لأنه قابل للتزوير)
+    let studentRecord = null;
     const authHeader = req.headers.authorization;
-    if (!studentId && authHeader && authHeader.startsWith('Bearer ')) {
+    if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
         const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         if (decoded && decoded.role === 'STUDENT') {
-          studentId = decoded.id;
+          studentRecord = await prisma.student.findUnique({ where: { id: decoded.id } });
         }
       } catch (e) {}
     }
 
-    if (!studentId && (studentName || parentPhone)) {
-      const phoneVariants = parentPhone ? getPhoneVariants(parentPhone) : [];
-      const match = await prisma.student.findFirst({
-        where: {
-          OR: [
-            ...(studentName ? [{ name: { equals: studentName.trim(), mode: 'insensitive' } }] : []),
-            ...(phoneVariants.length > 0 ? [
+    // دخول بدون حساب: نطابق برقم الهاتف فقط، وداخل مجموعات مدرس هذا الامتحان فقط،
+    // حتى لا تُربط النتيجة بطالب آخر له نفس الاسم عند مدرس مختلف
+    if (!studentRecord && parentPhone) {
+      const phoneVariants = getPhoneVariants(parentPhone);
+      if (phoneVariants.length > 0) {
+        const matches = await prisma.student.findMany({
+          where: {
+            status: 'APPROVED',
+            group: { teacherId: exam.teacherId },
+            OR: [
               { parentPhone: { in: phoneVariants } },
               { studentPhone: { in: phoneVariants } },
               { phone: { in: phoneVariants } }
-            ] : [])
-          ]
-        }
-      });
-      if (match) {
-        studentId = match.id;
+            ]
+          }
+        });
+        // نربط فقط لو الاسم المكتوب مطابق (إخوة بنفس رقم ولي الأمر، أو حد كتب رقم طالب تاني)،
+        // ولو مفيش اسم مكتوب وفيه طالب واحد بس بالرقم ده نربطه بيه
+        const typedName = (studentName || '').trim().toLowerCase();
+        studentRecord = typedName
+          ? matches.find(m => m.name.trim().toLowerCase() === typedName) || null
+          : (matches.length === 1 ? matches[0] : null);
       }
     }
 
-    let finalStudentName = studentName;
-    let finalParentPhone = parentPhone || '';
-
-    if (studentId) {
-      const studentRecord = await prisma.student.findUnique({ where: { id: studentId } });
-      if (studentRecord) {
-        if (!finalStudentName || finalStudentName === 'طالب') {
-          finalStudentName = studentRecord.name;
-        }
-        if (!finalParentPhone) {
-          finalParentPhone = studentRecord.parentPhone;
-        }
-      }
-    }
+    const studentId = studentRecord ? studentRecord.id : null;
+    let finalStudentName = studentRecord ? studentRecord.name : studentName;
+    let finalParentPhone = parentPhone || (studentRecord ? studentRecord.parentPhone : '');
 
     if (!finalStudentName) {
-      finalStudentName = accessCode.studentName || 'طالب';
+      finalStudentName = isGeneralCode(accessCode) ? 'طالب' : accessCode.studentName;
     }
 
-    // 🔒 التحقق الصارم لمنع مشاركة الكود: هل الكود مستخدم بالفعل من قِبل طالب آخر؟
-    if (accessCode.isUsed && accessCode.studentName && accessCode.studentName !== 'عام') {
-      if (finalStudentName && accessCode.studentName.trim() !== finalStudentName.trim()) {
-        return res.status(403).json({
-          error: `عفواً، هذا الكود تم تفعيله واستخدامه مسبقاً بواسطة الطالب (${accessCode.studentName})! لا يمكن لطالبين استخدام نفس الكود.`
-        });
-      }
+    // 🔒 الكود الشخصي مخصص لطالب واحد باسمه، أما الكود العام فيستخدمه كل طلاب المجموعة
+    const isPersonalCode = !isGeneralCode(accessCode);
+    if (isPersonalCode && accessCode.studentName.trim() !== finalStudentName.trim()) {
+      return res.status(403).json({
+        error: `عفواً، هذا الكود شخصي ومخصص للطالب (${accessCode.studentName})! لا يمكن لطالبين استخدام نفس الكود. اطلب الكود العام للامتحان من مدرسك.`
+      });
     }
 
     // إنشاء محاولة جديدة للطالب وربطها بمعرف الطالب
@@ -527,15 +524,14 @@ exports.studentJoinExam = async (req, res) => {
       }
     });
 
-    // حرق الكود وتسجيل استخدامه وتثبيته باسم الطالب لمنع تكراره نهائياً
-    await prisma.accessCode.update({
-      where: { id: accessCode.id },
-      data: {
-        isUsed: true,
-        usedAt: accessCode.usedAt || new Date(),
-        studentName: finalStudentName
-      }
-    });
+    // تسجيل استخدام الكود الشخصي فقط. الكود العام لا يُحرق ولا يُربط باسم أول طالب،
+    // وإلا سيُمنع باقي طلاب المجموعة من الدخول به
+    if (isPersonalCode && !accessCode.isUsed) {
+      await prisma.accessCode.update({
+        where: { id: accessCode.id },
+        data: { isUsed: true, usedAt: new Date() }
+      });
+    }
 
     return res.json({
       attemptId: attempt.id,
@@ -1370,7 +1366,7 @@ exports.duplicateExam = async (req, res) => {
           create: targetGroupIds.map(gId => ({ groupId: gId }))
         },
         accessCodes: {
-          create: [{ code: newCode }]
+          create: [{ code: newCode, studentName: GENERAL_CODE_NAME }]
         },
         questions: {
           create: sourceExam.questions.map(q => ({

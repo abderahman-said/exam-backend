@@ -1,7 +1,5 @@
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
-const { JWT_SECRET } = require('../middlewares/auth');
+const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
 const { 
   generateAIExplanation, 
   gradeEssayWithVision, 
@@ -85,67 +83,8 @@ function checkAndIncrementAIQuota(identifier, maxPerDay = 30) {
   };
 }
 
-// تسجيل دخول الطالب بحسابه الخاص
-exports.studentLogin = async (req, res) => {
-  try {
-    const { phone, password } = req.body;
-    if (!phone) {
-      return res.status(400).json({ error: 'يرجى إدخال رقم الهاتف المسجل' });
-    }
-
-    const searchPhones = getPhoneVariants(phone);
-
-    // البحث عن الطالب برقم الهاتف أو رقم ولي الأمر
-    const student = await prisma.student.findFirst({
-      where: {
-        OR: [
-          { phone: { in: searchPhones } },
-          { studentPhone: { in: searchPhones } },
-          { parentPhone: { in: searchPhones } }
-        ]
-      },
-      include: {
-        group: {
-          include: {
-            teacher: {
-              select: { name: true, centerName: true, phone: true }
-            }
-          }
-        }
-      }
-    });
-
-    if (!student) {
-      return res.status(404).json({ error: 'لم يتم العثور على طالب مسجل بهذا الرقم. يرجى التواصل مع معلمك لإضافتك للمجموعة.' });
-    }
-
-    const token = jwt.sign(
-      { id: student.id, name: student.name, role: 'STUDENT', groupId: student.groupId },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
-
-    const studentPayload = {
-      id: student.id,
-      name: student.name,
-      role: 'STUDENT',
-      groupName: student.group.name,
-      subject: student.group.subject,
-      teacherName: student.group.teacher.name,
-      centerName: student.group.teacher.centerName
-    };
-
-    return res.json({
-      message: 'تم تسجيل دخول الطالب بنجاح! 🎓',
-      token,
-      student: studentPayload,
-      user: studentPayload
-    });
-  } catch (err) {
-    console.error('Student login error:', err);
-    return res.status(500).json({ error: 'فشل تسجيل الدخول للطالب' });
-  }
-};
+// تسجيل دخول الطالب: نفس منطق /api/auth/student/login (كلمة مرور إلزامية ومنع الطلبات المعلقة)
+exports.studentLogin = require('./authController').studentLogin;
 
 // لوحة تحكم الطالب الكاملة (الامتحانات المتاحة، النتائج، وبنك الأخطاء للمراجعة)
 exports.getStudentDashboard = async (req, res) => {
@@ -172,7 +111,7 @@ exports.getStudentDashboard = async (req, res) => {
               include: {
                 exam: {
                   include: {
-                    accessCodes: { take: 1 },
+                    accessCodes: { where: generalCodeWhere, take: 1 },
                     _count: { select: { questions: true } }
                   }
                 }
@@ -224,7 +163,7 @@ exports.getStudentDashboard = async (req, res) => {
               include: {
                 exam: {
                   include: {
-                    accessCodes: { take: 1 },
+                    accessCodes: { where: generalCodeWhere, take: 1 },
                     _count: { select: { questions: true } }
                   }
                 }
@@ -307,7 +246,8 @@ exports.getStudentDashboard = async (req, res) => {
     const enrolledGroups = [];
 
     matchingStudents.forEach(ms => {
-      if (ms.group) {
+      // طلب انضمام لسه مستني موافقة المدرس: لا تظهر امتحانات هذه المجموعة
+      if (ms.group && ms.status !== 'PENDING') {
         enrolledGroups.push({
           id: ms.group.id,
           name: ms.group.name,
@@ -337,8 +277,9 @@ exports.getStudentDashboard = async (req, res) => {
     });
 
     // جلب كل امتحانات المعلمين (سواء الموجهة للمجموعة أو المفتوحة عامة)
-    const teacherIds = [...new Set(matchingStudents.map(ms => ms.group?.teacherId).filter(Boolean))];
-    const groupIds = matchingStudents.map(ms => ms.groupId).filter(Boolean);
+    const approvedMemberships = matchingStudents.filter(ms => ms.status !== 'PENDING');
+    const teacherIds = [...new Set(approvedMemberships.map(ms => ms.group?.teacherId).filter(Boolean))];
+    const groupIds = approvedMemberships.map(ms => ms.groupId).filter(Boolean);
 
     if (teacherIds.length > 0) {
       const allTeacherExams = await prisma.exam.findMany({
@@ -350,7 +291,7 @@ exports.getStudentDashboard = async (req, res) => {
           ]
         },
         include: {
-          accessCodes: { take: 1 },
+          accessCodes: { where: generalCodeWhere, take: 1 },
           _count: { select: { questions: true } },
           teacher: { select: { name: true, centerName: true } }
         }
@@ -374,6 +315,13 @@ exports.getStudentDashboard = async (req, res) => {
     }
 
     const availableExams = Array.from(availableExamsMap.values());
+
+    // امتحانات قديمة فقدت كودها العام (اتربط باسم أول طالب قبل الإصلاح): ننشئ لها كوداً عاماً جديداً
+    await Promise.all(availableExams.map(async (ex) => {
+      if (ex.code === 'DIRECT') {
+        ex.code = (await ensureGeneralCode(ex.id)).code;
+      }
+    }));
 
     // دالة مساعدة لتحديد المادة الدراسية بذكاء
     const detectSubject = (exam, teacherId) => {

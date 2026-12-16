@@ -40,10 +40,14 @@ exports.publicGetGroupInfo = async (req, res) => {
 exports.studentSelfRegister = async (req, res) => {
   try {
     const { groupId } = req.params;
-    const { name, parentPhone, studentPhone } = req.body;
+    const { name, parentPhone, studentPhone, password } = req.body;
 
     if (!name || !parentPhone) {
       return res.status(400).json({ error: 'اسم الطالب ورقم ولي الأمر (واتساب) مطلوبان' });
+    }
+    const chosenPassword = password ? String(password).trim() : '';
+    if (chosenPassword && chosenPassword.length < 6) {
+      return res.status(400).json({ error: 'كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل' });
     }
 
     const group = await prisma.group.findUnique({
@@ -81,7 +85,8 @@ exports.studentSelfRegister = async (req, res) => {
       });
     }
 
-    const defaultPassHash = await bcrypt.hash('123456', 10);
+    // كلمة المرور اللي اختارها الطالب، أو الافتراضية 123456 لو الواجهة القديمة لم ترسلها
+    const passHash = await bcrypt.hash(chosenPassword || '123456', 10);
 
     const newStudent = await prisma.student.create({
       data: {
@@ -89,7 +94,7 @@ exports.studentSelfRegister = async (req, res) => {
         parentPhone: cleanParentPhone,
         studentPhone: cleanStudentPhone,
         phone: cleanStudentPhone || cleanParentPhone,
-        passwordHash: defaultPassHash,
+        passwordHash: passHash,
         groupId,
         status: 'PENDING'
       }
@@ -200,7 +205,7 @@ exports.addStudent = async (req, res) => {
       where: { id: req.user.id },
       include: {
         groups: {
-          include: { _count: { select: { students: true } } }
+          include: { _count: { select: { students: { where: { status: 'APPROVED' } } } } }
         }
       }
     });
@@ -255,7 +260,7 @@ exports.addStudentsBatch = async (req, res) => {
       where: { id: req.user.id },
       include: {
         groups: {
-          include: { _count: { select: { students: true } } }
+          include: { _count: { select: { students: { where: { status: 'APPROVED' } } } } }
         }
       }
     });
