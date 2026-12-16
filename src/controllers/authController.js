@@ -197,18 +197,22 @@ exports.studentLogin = async (req, res) => {
     if (!rawPhone) {
       return res.status(400).json({ error: 'يرجى إدخال رقم الهاتف المسجل' });
     }
+    if (rawPass === undefined || rawPass === null || String(rawPass).trim() === '') {
+      return res.status(400).json({ error: 'يرجى إدخال كلمة المرور' });
+    }
 
     const phone = normalizePhone(rawPhone);
+    // نفس الرقم بصيغ مختلفة (010… / 10… / 2010… / +2010…). البحث الجزئي فقط على آخر 10 أرقام
+    // لرقم مصري كامل، حتى لا يطابق رقم ناقص (مثل "0") حسابات طلاب آخرين
+    const core = /^01\d{9}$/.test(phone) ? phone.slice(1) : null;
+    const variants = [phone, ...(core ? [core, '20' + core, '+20' + core, '0020' + core] : [])];
+    const phoneFields = ['phone', 'studentPhone', 'parentPhone'];
 
-    const student = await prisma.student.findFirst({
+    const candidates = await prisma.student.findMany({
       where: {
         OR: [
-          { phone },
-          { studentPhone: phone },
-          { parentPhone: phone },
-          { phone: { contains: phone } },
-          { studentPhone: { contains: phone } },
-          { parentPhone: { contains: phone } }
+          ...phoneFields.map(f => ({ [f]: { in: variants } })),
+          ...(core ? phoneFields.map(f => ({ [f]: { contains: core } })) : [])
         ]
       },
       include: {
@@ -220,15 +224,27 @@ exports.studentLogin = async (req, res) => {
       }
     });
 
-    if (!student) {
+    if (candidates.length === 0) {
       return res.status(404).json({ error: 'لم يتم العثور على طالب مسجل بهذا الرقم. تأكد من إضافتك بواسطة المعلم أولاً.' });
     }
 
-    if (rawPass !== undefined && rawPass !== null && rawPass !== '' && student.passwordHash) {
-      const isMatch = await bcrypt.compare(String(rawPass).trim(), String(student.passwordHash));
-      if (!isMatch) {
-        return res.status(400).json({ error: 'كلمة المرور غير صحيحة' });
+    const approved = candidates.filter(s => s.status !== 'PENDING');
+    if (approved.length === 0) {
+      return res.status(403).json({ error: 'طلب انضمامك لسه مستني موافقة المدرس. هتقدر تدخل أول ما يوافق عليك.' });
+    }
+
+    // نفس الرقم ممكن يكون مسجل عند أكثر من مدرس (أو لإخوة)، فنختار الحساب اللي كلمة سره مطابقة
+    const password = String(rawPass).trim();
+    let student = null;
+    for (const s of approved) {
+      if (s.passwordHash && await bcrypt.compare(password, String(s.passwordHash))) {
+        student = s;
+        break;
       }
+    }
+
+    if (!student) {
+      return res.status(400).json({ error: 'كلمة المرور غير صحيحة. لو المدرس هو اللي سجّلك، كلمة المرور الافتراضية 123456.' });
     }
 
     const token = jwt.sign(
@@ -237,18 +253,23 @@ exports.studentLogin = async (req, res) => {
       { expiresIn: '30d' }
     );
 
+    const user = {
+      id: student.id,
+      name: student.name,
+      role: 'STUDENT',
+      parentPhone: student.parentPhone,
+      phone: student.phone || student.studentPhone || student.parentPhone,
+      groupName: student.group.name,
+      subject: student.group.subject,
+      teacherName: student.group.teacher.name,
+      centerName: student.group.teacher.centerName
+    };
+
     return res.json({
       message: 'تم تسجيل دخول الطالب بنجاح! 🎓',
       token,
-      user: {
-        id: student.id,
-        name: student.name,
-        role: 'STUDENT',
-        groupName: student.group.name,
-        subject: student.group.subject,
-        teacherName: student.group.teacher.name,
-        centerName: student.group.teacher.centerName
-      }
+      user,
+      student: user
     });
   } catch (err) {
     console.error('Student login error:', err);
