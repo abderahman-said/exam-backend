@@ -40,6 +40,30 @@ function getPhoneVariants(phone) {
   return [...variants].filter(Boolean);
 }
 
+const { getPlatformConfig } = require('../utils/platformConfig');
+const { AI_KIND, trackAI, remainingStudentAI } = require('../utils/aiUsage');
+const { isOnFreePlan } = require('../utils/subscription');
+
+// حد الشرح والشات الشهري لكل طالب، من إعدادات المنصة
+async function checkStudentAI(studentId) {
+  const [{ aiMonthlyLimit }, student] = await Promise.all([
+    getPlatformConfig(),
+    prisma.student.findUnique({
+      where: { id: studentId },
+      select: { group: { select: { teacher: { select: { id: true, subscriptionStatus: true, subscriptionExpiresAt: true } } } } }
+    })
+  ]);
+  const teacher = student?.group?.teacher;
+  if (aiMonthlyLimit === 0 || (teacher && isOnFreePlan(teacher))) {
+    return { allowed: false, message: 'الشرح بالذكاء الاصطناعي مش متاح دلوقتي. اسأل مدرسك عن السؤال.' };
+  }
+  const remaining = await remainingStudentAI(studentId, aiMonthlyLimit);
+  if (remaining === 0) {
+    return { allowed: false, message: `خلّصت الـ ${aiMonthlyLimit} شرح المتاحين ليك الشهر ده. هيتجددوا أول الشهر الجاي.` };
+  }
+  return { allowed: true, remaining, teacherId: teacher?.id || null };
+}
+
 // Rate limiting & quota map for student AI interactions (Tutor Chat & Explanations)
 const studentAIRateLimits = new Map();
 
@@ -478,6 +502,11 @@ exports.aiExplainQuestion = async (req, res) => {
       return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
     }
 
+    const access = await checkStudentAI(req.user.id);
+    if (!access.allowed) {
+      return res.status(429).json({ error: access.message, remaining: 0 });
+    }
+
     const { 
       questionIndex, 
       studentAnswer, 
@@ -503,7 +532,7 @@ exports.aiExplainQuestion = async (req, res) => {
       else subject = 'العلوم';
     }
 
-    const aiResult = await generateAIExplanation({
+    const aiResult = await trackAI({ kind: AI_KIND.EXPLAIN, teacherId: access.teacherId, studentId: req.user.id }, () => generateAIExplanation({
       questionIndex,
       studentAnswer,
       correctAnswer,
@@ -512,7 +541,7 @@ exports.aiExplainQuestion = async (req, res) => {
       subject,
       teacherExplanation,
       teacherName
-    });
+    }));
 
     const explanation = {
       questionNumber: questionIndex || 1,
@@ -572,6 +601,11 @@ exports.aiChat = async (req, res) => {
       return res.status(400).json({ error: 'رسالة السؤال مطلوبة' });
     }
 
+    const access = await checkStudentAI(req.user.id);
+    if (!access.allowed) {
+      return res.status(429).json({ error: access.message, remaining: 0 });
+    }
+
     // جلب بيانات الطالب
     const student = await prisma.student.findUnique({
       where: { id: req.user.id },
@@ -585,20 +619,20 @@ exports.aiChat = async (req, res) => {
     const studentName = student?.name || req.user.name || 'يا بطل';
     const activeSubject = subject || student?.group?.subject || 'الفيزياء';
 
-    const result = await chatWithAITutor({
+    const result = await trackAI({ kind: AI_KIND.CHAT, teacherId: access.teacherId, studentId: req.user.id }, () => chatWithAITutor({
       message: message.trim(),
       history,
       studentName,
       subject: activeSubject,
       contextQuestion
-    });
+    }));
 
     return res.json({
       success: true,
       reply: result.reply,
       provider: result.provider,
       isLiveAI: result.isLiveAI,
-      remainingQuota: quotaCheck.remaining,
+      remainingQuota: Math.min(quotaCheck.remaining, access.remaining - (result.isLiveAI ? 1 : 0)),
       timestamp: new Date().toISOString()
     });
   } catch (err) {

@@ -46,6 +46,7 @@ app.use('/api/groups', groupRoutes);
 app.use('/api/exams', examRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/subscription', subscriptionRoutes);
+app.get('/api/plans', require('./controllers/subscriptionController').getPublicPlans);
 app.use('/api/student', studentRoutes);
 app.use('/api/students', studentRoutes);
 

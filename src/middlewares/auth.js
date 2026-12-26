@@ -52,33 +52,43 @@ function requireTeacher(req, res, next) {
   });
 }
 
-// فحص سريان اشتراك المعلم (حماية الـ 10% الخاصة بصاحب المنصة ومنع العمل بدون سداد)
+// فحص أن عدد طلاب المعلم داخل سعة باقته (اللي اشتراكه خلص بيرجع للباقة المجانية)
 async function requireActiveTeacher(req, res, next) {
   requireTeacher(req, res, async () => {
     try {
-      const prisma = require('../prisma');
-      const teacher = await prisma.teacher.findUnique({
-        where: { id: req.user.id },
-        select: { subscriptionStatus: true, subscriptionExpiresAt: true }
-      });
+      const { getSubscriptionState } = require('../utils/subscription');
+      const state = await getSubscriptionState(req.user.id);
 
-      if (!teacher) {
+      if (!state) {
         return res.status(404).json({ error: 'حساب المعلم غير موجود' });
       }
 
-      const isExpired = teacher.subscriptionExpiresAt && new Date(teacher.subscriptionExpiresAt) < new Date();
-      if (teacher.subscriptionStatus === 'EXPIRED' || (teacher.subscriptionStatus !== 'TRIAL' && isExpired)) {
+      if (state.overLimit) {
         return res.status(403).json({
-          error: 'انتهت فترة اشتراكك في المنصة. يرجى سداد عمولة المنصة (10%) عبر انستاباي أو فودافون كاش للاستمرار في إنشاء الامتحانات.',
-          subscriptionExpired: true
+          error: `عدد طلابك (${state.activeStudents}) أكبر من سعة باقتك${state.isFree ? ' المجانية' : ''} (${state.studentLimit}). رقّي الباقة من صفحة «الاشتراك» للاستمرار.`,
+          studentLimitExceeded: true
         });
       }
 
+      req.subscription = state;
       next();
     } catch (err) {
       console.error('requireActiveTeacher error:', err);
       return res.status(500).json({ error: 'تعذر التحقق من حالة اشتراك المعلم، يرجى المحاولة لاحقاً' });
     }
+  });
+}
+
+// أدوات الـ AI اللي مالهاش حد استخدام متاحة في الباقات المدفوعة بس
+function requirePaidPlan(req, res, next) {
+  requireActiveTeacher(req, res, () => {
+    if (req.subscription.isFree) {
+      return res.status(403).json({
+        error: 'الأداة دي متاحة في الباقات المدفوعة. اختار باقتك من صفحة «الاشتراك».',
+        planRequired: true
+      });
+    }
+    next();
   });
 }
 
@@ -96,6 +106,7 @@ module.exports = {
   requireAdmin,
   requireTeacher,
   requireActiveTeacher,
+  requirePaidPlan,
   requireStudent,
   JWT_SECRET
 };

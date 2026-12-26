@@ -9,6 +9,8 @@ router.use(requireAdmin);
 
 router.get('/stats', adminController.getPlatformStats);
 router.get('/teachers', adminController.getAllTeachers);
+router.post('/teachers/:id/activate', adminController.activatePlan);
+router.get('/pilot', adminController.getPilotMetrics);
 router.get('/payments', adminController.getSubscriptionPayments);
 router.patch('/payments/:id/status', adminController.updatePaymentStatus);
 router.get('/settings', adminController.getPlatformSettings);
