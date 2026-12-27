@@ -433,6 +433,7 @@ exports.getStudentDashboard = async (req, res) => {
               imageUrl,
               options,
               studentAnswer: ans.answerGiven,
+              hasAnswerPhoto: Boolean(ans.answerImageUrl),
               correctAnswer: ans.question.correctAnswer,
               explanation: ans.question.explanation || 'راجع هذا المفهوم مع معلمك',
               degree: ans.question.degree,

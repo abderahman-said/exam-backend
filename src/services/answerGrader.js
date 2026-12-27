@@ -1,14 +1,15 @@
 // تصحيح المقالي و«أكمل» والتأكد من مفتاح الحل.
 // القاعدة في الملف ده كله: لو مش متأكدين، الإجابة تروح للمدرس بسبب واضح، ومفيش درجة بتتخمّن
 const { askGemini, textPart, imagePart, FIRST_LOOK, SECOND_LOOK } = require('./gemini');
-const { MATCH, matchShortAnswer, matchChoice, normalize, compact } = require('../utils/answerMatch');
+const { MATCH, matchShortAnswer, matchFillBlank, blankKeys, matchChoice, normalize, compact } = require('../utils/answerMatch');
 
 const REVIEW = {
   UNAVAILABLE: 'التصحيح التلقائي كان واقف، صحّحها بنفسك',
   LIMIT: 'زيادة عن حد المقالي في باقتك، صحّحها بنفسك',
   UNREADABLE: 'الصورة مش مقروءة، بص عليها بنفسك',
   UNSURE: 'التصحيح التلقائي مش متأكد',
-  NO_MODEL: 'السؤال من غير إجابة نموذجية، راجع الدرجة المقترحة'
+  NO_MODEL: 'السؤال من غير إجابة نموذجية، راجع الدرجة المقترحة',
+  SOME_BLANKS: 'جزء من الفراغات صح، حدّد الدرجة'
 };
 
 const MAX_ANSWER_CHARS = 8000;
@@ -285,6 +286,7 @@ const SHORT_SYSTEM = `أنت مصحّح أسئلة «أكمل». ${DATA_RULE}
 - CORRECT: نفس المعنى أو مرادف علمي مقبول، أو نفس الرقم بعد تحويل الوحدة أو تقريب مناسب، أو نقص الوحدة وهي واضحة من السؤال، أو غلطة إملاء بسيطة مابتغيّرش المعنى.
 - INCORRECT: معنى مختلف أو أعم أو أخص من المطلوب، أو عكس المعنى، أو إجابة ناقصة، أو أكتر من إجابة مختلفة، أو رمز علمي مختلف (CO غير Co).
 accepted فيها الإجابة المعتمدة، والفاصلة بتفصل بين إجابات كل واحدة منها مقبولة لوحدها.
+لو العنصر فيه blanks بدل accepted، السؤال فيه كذا فراغ ودي إجابة كل فراغ بالترتيب: CORRECT بس لو كلهم صح في مكانهم. correctBlanks عدد الفراغات الصح. من غير blanks اكتب correctBlanks = 0.
 confidence = HIGH بس لو أي مدرس هيقول نفس الحكم. reason جملة قصيرة بالعامية المصرية. لازم ترد على كل id مرة واحدة.`;
 
 const SHORT_SCHEMA = {
@@ -295,10 +297,10 @@ const SHORT_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          id: { type: 'integer' }, reason: { type: 'string' },
+          id: { type: 'integer' }, reason: { type: 'string' }, correctBlanks: { type: 'integer' },
           verdict: { type: 'string', enum: ['CORRECT', 'INCORRECT'] }, confidence: CONFIDENCE
         },
-        required: ['id', 'reason', 'verdict', 'confidence']
+        required: ['id', 'reason', 'correctBlanks', 'verdict', 'confidence']
       }
     }
   },
@@ -308,10 +310,12 @@ const SHORT_SCHEMA = {
 /** items: [{ questionText, correctAnswer, studentAnswer }]. بيرجع لكل واحد { isCorrect, needsReview, reviewReason, note } */
 async function gradeShortAnswers(items, { subject, deadline } = {}) {
   const results = items.map(item => {
-    const match = matchShortAnswer(item.studentAnswer, item.correctAnswer);
+    const match = matchFillBlank(item.studentAnswer, item.correctAnswer, item.questionText);
     if (match === MATCH.UNSURE) return null;
     return { isCorrect: match === MATCH.RIGHT, needsReview: false, reviewReason: null, note: match === MATCH.RIGHT ? 'مطابقة للإجابة النموذجية' : '' };
   });
+
+  const blanks = items.map(item => blankKeys(item.correctAnswer, item.questionText));
 
   const look = async (indexes, models) => {
     const { answer, model } = await askGemini({
@@ -319,7 +323,7 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
       parts: [data({
         subject,
         items: indexes.map(i => ({
-          id: i, question: items[i].questionText, accepted: items[i].correctAnswer,
+          id: i, question: items[i].questionText, ...(blanks[i] ? { blanks: blanks[i] } : { accepted: items[i].correctAnswer }),
           studentAnswer: String(items[i].studentAnswer).slice(0, 1000)
         }))
       })],
@@ -350,6 +354,11 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
       doubtful.forEach(i => {
         const [a, b] = [first.get(i), second.get(i)];
         const agreed = a.verdict === b.verdict && b.confidence !== 'LOW' && items[i].correctAnswer?.trim();
+        // فراغ صح وفراغ غلط: الدرجة قرار المدرس
+        if (blanks[i] && agreed && b.verdict === 'INCORRECT' && b.correctBlanks > 0) {
+          settle(i, b, REVIEW.SOME_BLANKS);
+          return;
+        }
         // مختلفين: مؤقتاً غلط لحد ما المدرس يقرر
         settle(i, agreed ? b : { ...b, verdict: a.verdict === b.verdict ? b.verdict : 'INCORRECT' }, agreed ? null : REVIEW.UNSURE);
       });
@@ -364,8 +373,9 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
 
 const KEY_SYSTEM = `أنت مدرس مصري خبير بتراجع امتحان قبل ما يتنشر للطلبة. ${DATA_RULE}
 لكل سؤال: حله بنفسك خطوة خطوة، واكتب إجابتك في answer.
-- MCQ: اكتب حرف الاختيار الصح بس (أ أو ب أو ج أو د). لو مفيش اختيار صح، أو فيه أكتر من واحد صح، اكتب «مفيش» واشرح في reason.
+- MCQ: اكتب حرف الاختيار الصح بس زي ما هو في options. لو مفيش اختيار صح، أو فيه أكتر من واحد صح، اكتب «مفيش» واشرح في reason.
 - FILL_BLANK وESSAY: teacherAnswer هي إجابة المدرس. agrees = true لو صح، حتى لو مكتوبة بطريقة مختلفة أو مختصرة.
+- teacherAnswer الفاضية معناها إن المدرس لسه ماكتبش إجابة: agrees = false واكتب إجابتك. في FILL_BLANK لو فيه كذا فراغ، اكتب إجاباتهم بالترتيب وبينهم فاصلة.
 - لو السؤال ناقص أو محتاج رسمة مش موجودة، confidence = LOW.
 - confidence = HIGH بس لو متأكد تماماً. reason سطر واحد بالعامية المصرية فيه السبب العلمي أو الحساب.`;
 
@@ -384,13 +394,16 @@ const KEY_SCHEMA = {
   required: ['results']
 };
 
-/** questions: [{ type, text, options, correctAnswer, steps, figure }]. بيرجع الأسئلة اللي إجابتها شكلها غلط بس */
+/**
+ * questions: [{ type, text, options, correctAnswer, steps, figure }].
+ * issues: الأسئلة اللي إجابتها شكلها غلط أو فاضية. unsure: أرقام الأسئلة اللي المراجعة مش متأكدة منها أو ماوصلتلهاش
+ */
 async function checkAnswerKey(questions, { subject, deadline } = {}) {
   const CHUNK = 8;
   const chunks = [];
   for (let i = 0; i < questions.length; i += CHUNK) chunks.push(questions.slice(i, i + CHUNK).map((q, k) => ({ ...q, id: i + k })));
 
-  const answers = await Promise.all(chunks.map(chunk => askGemini({
+  const answers = await Promise.allSettled(chunks.map(chunk => askGemini({
     system: KEY_SYSTEM,
     parts: [
       ...chunk.flatMap(q => (q.figure ? [textPart(`رسمة سؤال ${q.id}:`), imagePart(q.figure)] : [])),
@@ -407,13 +420,28 @@ async function checkAnswerKey(questions, { subject, deadline } = {}) {
     check: a => chunk.every(q => list(a.results).filter(r => r.id === q.id).length === 1)
   })));
 
-  return answers.flatMap(a => a.answer.results).filter(r => {
-    const q = questions[r.id];
-    if (!q || r.confidence !== 'HIGH') return false;
-    if (q.type === 'MCQ') return !matchChoice(r.answer, q.correctAnswer);
-    if (q.type === 'FILL_BLANK' && matchShortAnswer(r.answer, q.correctAnswer) === MATCH.RIGHT) return false;
-    return !r.agrees;
-  }).map(r => ({ index: r.id, suggestedAnswer: String(r.answer).trim(), reason: String(r.reason).trim() }));
+  if (answers.every(a => a.status === 'rejected')) throw answers[0].reason;
+
+  const results = new Map(answers.flatMap(a => (a.status === 'fulfilled' ? a.value.answer.results : [])).map(r => [r.id, r]));
+  const issues = [];
+  const unsure = [];
+  questions.forEach((q, index) => {
+    const r = results.get(index);
+    if (!r || r.confidence !== 'HIGH') {
+      unsure.push(index);
+      return;
+    }
+    if (isKeyRight(q, r)) return;
+    issues.push({ index, suggestedAnswer: String(r.answer).trim(), reason: String(r.reason).trim() });
+  });
+  return { issues, unsure };
+}
+
+function isKeyRight(q, r) {
+  if (q.type === 'MCQ') return matchChoice(r.answer, q.correctAnswer);
+  const key = String(q.type === 'ESSAY' ? q.steps || q.correctAnswer : q.correctAnswer).trim();
+  if (!key) return false;
+  return r.agrees || (q.type === 'FILL_BLANK' && matchFillBlank(r.answer, key, q.text) === MATCH.RIGHT);
 }
 
 module.exports = { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, checkAnswerKey, matchChoice, REVIEW };

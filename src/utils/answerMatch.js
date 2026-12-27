@@ -156,6 +156,27 @@ function matchShortAnswer(studentAnswer, key) {
   return clearlyOff ? MATCH.WRONG : MATCH.UNSURE;
 }
 
+// «عدد البروتونات ...... وعدد النيوترونات ......»: كل مجموعة نقط أو شرط فراغ
+const countBlanks = (questionText) => (String(questionText ?? '').match(/(?:\.\s?){3,}|…+|_{2,}|-{4,}/g) || []).length;
+
+/** إجابة كل فراغ لوحدها، لو السؤال فيه كذا فراغ والمفتاح فيه إجابة لكل واحد. null: فراغ واحد */
+function blankKeys(key, questionText) {
+  const count = countBlanks(questionText);
+  if (count < 2) return null;
+  const parts = String(key ?? '').split(/[،|\n]|,(?!\d{3}(?!\d))/).map(p => p.trim()).filter(Boolean);
+  return parts.length === count ? parts : null;
+}
+
+/** زي matchShortAnswer، بس الفاصلة بين فراغين معناها «و» مش «أو»: لازم كلهم يبقوا صح وبالترتيب */
+function matchFillBlank(studentAnswer, key, questionText) {
+  const keys = blankKeys(key, questionText);
+  if (!keys) return matchShortAnswer(studentAnswer, key);
+  if (!compact(normalize(studentAnswer))) return MATCH.WRONG;
+  const given = String(studentAnswer).split(/[،|\n;؛]|,(?!\d{3}(?!\d))|\s+و\s+/).map(p => p.trim()).filter(Boolean);
+  // جزء صح وجزء غلط، أو ترتيب مختلف: مش غلط أكيد
+  return given.length === keys.length && given.every((g, i) => matchShortAnswer(g, keys[i]) === MATCH.RIGHT) ? MATCH.RIGHT : MATCH.UNSURE;
+}
+
 function matchChoice(studentAnswer, key) {
   const expected = toOptionLetter(key);
   if (expected) return toOptionLetter(studentAnswer) === expected;
@@ -163,4 +184,4 @@ function matchChoice(studentAnswer, key) {
   return Boolean(student) && student === compact(normalize(key));
 }
 
-module.exports = { MATCH, matchShortAnswer, matchChoice, acceptedAnswers, normalize, compact };
+module.exports = { MATCH, matchShortAnswer, matchFillBlank, blankKeys, countBlanks, matchChoice, acceptedAnswers, normalize, compact };

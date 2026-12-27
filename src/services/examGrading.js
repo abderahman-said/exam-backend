@@ -1,7 +1,7 @@
 // تصحيح إجابات امتحان كامل: اللي بيتقارن مباشرة بيتصحّح فوراً، والباقي بيروح للذكاء الاصطناعي
 const prisma = require('../prisma');
 const { readImage } = require('../utils/files');
-const { MATCH, matchShortAnswer, matchChoice } = require('../utils/answerMatch');
+const { MATCH, matchFillBlank, matchChoice } = require('../utils/answerMatch');
 const { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, REVIEW } = require('./answerGrader');
 const { isConfigured } = require('./gemini');
 const { trackEssays } = require('../utils/aiUsage');
@@ -41,7 +41,7 @@ const result = (degreeEarned, isCorrect, aiFeedback = null, reviewReason = null)
 /** التصحيح الأكيد من غير ذكاء اصطناعي. null: الإجابة دي محتاجة تصحيح تاني */
 function gradeDirectly(question, answerGiven, hasImage) {
   if (question.type === 'FILL_BLANK') {
-    const match = matchShortAnswer(answerGiven, question.key);
+    const match = matchFillBlank(answerGiven, question.key, question.text);
     if (match === MATCH.UNSURE) return null;
     return match === MATCH.RIGHT ? result(question.degree, true, 'مطابقة للإجابة النموذجية') : result(0, false);
   }
