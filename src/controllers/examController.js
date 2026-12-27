@@ -16,6 +16,16 @@ const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questions
 const { gradeEssayWithVision, gradeTextAnswer, extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
 const { AI_KIND, trackAI } = require('../utils/aiUsage');
 const { toStudentQuestion } = require('../utils/studentQuestion');
+const {
+  SHOW_ANSWERS,
+  ScheduleError,
+  isEntryClosed,
+  isSubmissionClosed,
+  answersVisibility,
+  minutesAllowed,
+  parseDeadline,
+  formatDateTime
+} = require('../utils/examSchedule');
 const { getPlatformConfig } = require('../utils/platformConfig');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
@@ -210,7 +220,7 @@ exports.createExam = async (req, res) => {
         showAnswers,
         totalDegree,
         startsAt: startsAt ? new Date(startsAt) : null,
-        endsAt: endsAt ? new Date(endsAt) : null,
+        endsAt: parseDeadline(endsAt),
         teacherId: req.user.id,
         questions: {
           create: questionsToCreate
@@ -257,6 +267,7 @@ exports.createExam = async (req, res) => {
       }
     });
   } catch (err) {
+    if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
     console.error('Create exam error:', err);
     return res.status(500).json({ error: 'فشل إنشاء الامتحان، تأكد من صحة البيانات والملف' });
   }
@@ -397,6 +408,7 @@ exports.getExamDetails = async (req, res) => {
 
     return res.json({
       exam: await withGeneralCodeFirst(exam),
+      answersVisibility: answersVisibility(exam),
       models,
       sheetPageSize: SHEET_PAGE_SIZE,
       triageQueue,
@@ -454,9 +466,9 @@ exports.studentJoinExam = async (req, res) => {
     // فحص موعد الامتحان
     const now = new Date();
     if (exam.startsAt && now < new Date(exam.startsAt)) {
-      return res.status(400).json({ error: `الامتحان لم يبدأ بعد، موعد البدء: ${new Date(exam.startsAt).toLocaleString('ar-EG')}` });
+      return res.status(400).json({ error: `الامتحان لم يبدأ بعد، موعد البدء: ${formatDateTime(exam.startsAt)}` });
     }
-    if (exam.endsAt && now > new Date(exam.endsAt)) {
+    if (isEntryClosed(exam, now)) {
       return res.status(400).json({ error: 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان' });
     }
 
@@ -570,7 +582,7 @@ exports.studentJoinExam = async (req, res) => {
         title: exam.title,
         type: exam.type,
         pdfUrl: exam.pdfUrl,
-        durationMins: exam.durationMins,
+        durationMins: minutesAllowed(exam),
         totalDegree: exam.totalDegree,
         questions: exam.questions.map(toStudentQuestion)
       },
@@ -647,6 +659,10 @@ exports.submitExam = async (req, res) => {
 
     if (attempt.isCompleted) {
       return res.status(400).json({ error: 'تم تسليم هذا الامتحان مسبقاً' });
+    }
+
+    if (isSubmissionClosed(attempt.exam)) {
+      return res.status(403).json({ error: `موعد التسليم خلص ${formatDateTime(attempt.exam.endsAt)}. سيب الصفحة دي مفتوحة، ولما مدرسك يمدّ الموعد اضغط «سلّم» تاني.`, deadlinePassed: true });
     }
 
     // فتح الامتحان مرتين وسلّم واحدة: التانية ماتتقبلش
@@ -817,6 +833,7 @@ exports.submitExam = async (req, res) => {
       score: finalScore,
       totalDegree: attempt.exam.totalDegree,
       showAnswers: attempt.exam.showAnswers,
+      answersVisibility: answersVisibility(attempt.exam),
       tabSwitchCount: attempt.tabSwitchCount,
       attemptId: attempt.id,
       examId: attempt.exam.id,
@@ -825,6 +842,37 @@ exports.submitExam = async (req, res) => {
   } catch (err) {
     console.error('Submit exam error:', err);
     return res.status(500).json({ error: 'حدث خطأ أثناء تسليم الامتحان' });
+  }
+};
+
+// تغيير موعد التسليم، أو وقت ظهور الإجابات الصح للطلبة
+exports.updateExamSchedule = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const exam = await prisma.exam.findFirst({ where: { id, teacherId: req.user.id }, select: { id: true } });
+    if (!exam) {
+      return res.status(404).json({ error: 'الامتحان غير موجود' });
+    }
+
+    const data = {};
+    if (req.body.endsAt !== undefined) data.endsAt = parseDeadline(req.body.endsAt);
+    if (req.body.showAnswers !== undefined) {
+      if (!Object.values(SHOW_ANSWERS).includes(req.body.showAnswers)) {
+        return res.status(400).json({ error: 'اختيار ظهور الإجابات غير صالح' });
+      }
+      data.showAnswers = req.body.showAnswers;
+    }
+
+    const updated = await prisma.exam.update({
+      where: { id },
+      data,
+      select: { id: true, endsAt: true, showAnswers: true, durationMins: true }
+    });
+    return res.json({ exam: updated, answersVisibility: answersVisibility(updated) });
+  } catch (err) {
+    if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
+    console.error('Update exam schedule error:', err);
+    return res.status(500).json({ error: 'الموعد مااتحفظش. جرّب تاني.' });
   }
 };
 
@@ -933,6 +981,9 @@ exports.getParentReport = async (req, res) => {
     const percentage = attempt.totalDegree > 0 ? Math.round((attempt.score / attempt.totalDegree) * 100) : 0;
     const isHonored = percentage >= 85;
 
+    // قبل ميعاد الظهور بنخفي تفاصيل الأسئلة كلها، حتى الصح والغلط: إجابة الطالب الصح هي نفسها الحل
+    const answers = answersVisibility(attempt.exam);
+
     return res.json({
       report: {
         attemptId: attempt.id,
@@ -946,7 +997,10 @@ exports.getParentReport = async (req, res) => {
         tabSwitchCount: attempt.tabSwitchCount,
         submittedAt: attempt.submittedAt,
         isHonored,
-        answers: attempt.answers.map(ans => {
+        wrongCount: attempt.answers.filter(ans => !ans.isCorrect).length,
+        answersHidden: !answers.visible,
+        answersAt: answers.at,
+        answers: !answers.visible ? [] : attempt.answers.map(ans => {
           let qDetails = null;
           try {
             if (ans.question?.text && ans.question.text.startsWith('{')) {
@@ -1538,9 +1592,10 @@ exports.duplicateExam = async (req, res) => {
         type: sourceExam.type,
         pdfUrl: sourceExam.pdfUrl,
         durationMins: newDuration,
-        startsAt: startsAt ? new Date(startsAt) : sourceExam.startsAt,
-        endsAt: endsAt ? new Date(endsAt) : sourceExam.endsAt,
-        showAnswers: sourceExam.showAnswers,
+        // المواعيد بتتبعت من شاشة التكرار. الفاضي يعني من غير موعد، مش موعد الامتحان القديم
+        startsAt: startsAt ? new Date(startsAt) : null,
+        endsAt: parseDeadline(endsAt),
+        showAnswers: sourceExam.showAnswers === SHOW_ANSWERS.MANUAL_SHOWN ? SHOW_ANSWERS.MANUAL : sourceExam.showAnswers,
         totalDegree: sourceExam.totalDegree,
         passScore: sourceExam.passScore,
         groups: {
@@ -1573,6 +1628,7 @@ exports.duplicateExam = async (req, res) => {
       code: newCode
     });
   } catch (err) {
+    if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
     console.error('Duplicate exam error:', err);
     return res.status(500).json({ error: 'فشل تكرار الامتحان: ' + err.message });
   }

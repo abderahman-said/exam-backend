@@ -19,6 +19,7 @@ router.patch('/attempts/:attemptId/answers/:answerId', requireAuth, examControll
 router.get('/', requireAuth, examController.getTeacherExams);
 router.post('/', requireActiveTeacher, upload.single('pdfFile'), examController.createExam);
 router.get('/:id', requireAuth, examController.getExamDetails);
+router.patch('/:id/schedule', requireAuth, examController.updateExamSchedule);
 router.get('/:id/export-excel', requireAuth, examController.exportToExcel);
 router.post('/:id/omr-scan', requireActiveTeacher, requireScanCapacity, upload.single('sheetImage'), examController.omrScanSubmit);
 router.post('/:id/duplicate', requireActiveTeacher, examController.duplicateExam);
