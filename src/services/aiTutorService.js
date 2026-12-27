@@ -11,6 +11,8 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 
+const { recordTokens, recordGemini } = require('../utils/aiUsage');
+
 function cleanAndParseJSON(str) {
   let cleaned = str.trim();
   if (cleaned.startsWith('```json')) {
@@ -53,6 +55,7 @@ async function callGeminiAPI(apiKey, prompt) {
       }
 
       const data = await res.json();
+      recordGemini(model, data);
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
 
@@ -91,6 +94,7 @@ async function callOpenAICompatibleAPI(endpoint, apiKey, model, prompt) {
   }
 
   const data = await res.json();
+  recordTokens(model, data.usage?.prompt_tokens, data.usage?.completion_tokens);
   const rawText = data.choices?.[0]?.message?.content;
   if (!rawText) throw new Error('Empty response from AI API');
 
@@ -373,6 +377,7 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
       }
 
       const data = await res.json();
+      recordGemini(model, data);
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
 
@@ -889,6 +894,7 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
         }
 
         const data = await res.json();
+        recordGemini(model, data);
         const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
         if (rawText && rawText.trim()) {
           return {
@@ -911,36 +917,49 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
   };
 }
 
+function visionError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+const OPTION_LETTERS = { 'أ': 'أ', 'ا': 'أ', 'إ': 'أ', 'ب': 'ب', 'ج': 'ج', 'د': 'د', A: 'أ', B: 'ب', C: 'ج', D: 'د' };
+const toOptionLetter = (value) => OPTION_LETTERS[String(value || '').trim().toUpperCase()] || '';
+
 /**
  * فحص وتصحيح ورقة البابل شيت بالكاميرا بالذكاء الاصطناعي (Optical Mark Recognition - OMR)
  * يقرأ تظليلات الدوائر (أ، ب، ج، د) واسم الطالب المكتوب بخط اليد بدقة بصرية
+ * لو القراءة فشلت يرمي خطأ بكود واضح، ولا يرجع إجابات فاضية أبداً (كانت بتتسجل صفر للطالب)
  */
 async function recognizeBubbleSheetWithVision({
   imageBase64,
   imageMimeType = 'image/jpeg',
-  questionsCount = 10,
-  modelCode = 'A'
+  firstQuestion = 1,
+  lastQuestion = 10
 }) {
+  const questionsCount = lastQuestion - firstQuestion + 1;
   const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw visionError('VISION_NOT_CONFIGURED', 'GEMINI_API_KEY is missing');
 
-  if (apiKey && imageBase64) {
-    try {
-      const prompt = `أنت خبير فحص ومصحح بصري آلي دقيق لأوراق البابل شيت (Optical Mark Recognition - OMR) المعتمد لمنظومة "كَنترول".
+  const prompt = `أنت خبير فحص ومصحح بصري آلي دقيق لأوراق البابل شيت (Optical Mark Recognition - OMR) المعتمد لمنظومة "كَنترول".
 مهمتك:
 افحص صورة ورقة البابل شيت المرفقة بدقة بصرية متناهية:
 1. اقرأ اسم الطالب ورقم الهاتف أو رقم الجلوس المكتوب بخط اليد باللغة العربية في رأس الورقة بدقة OCR.
-2. تفحص شبكة دوائر التظليل للأسئلة من رقم 1 إلى ${questionsCount}.
+2. تفحص شبكة دوائر التظليل للأسئلة من رقم ${firstQuestion} إلى ${lastQuestion} (أرقام الأسئلة مطبوعة بجانب الدوائر).
 3. لكل سؤال، حدد أي دائرة مظللة بالكامل أو جزئياً بالقلم (أ، ب، ج، د):
    - إذا كان الطالب قد ظلل حرفاً واضحاً، ضعه: "أ" أو "ب" أو "ج" أو "د".
    - إذا كانت الدوائر فارغة بدون أي تظليل لهذا السؤال، ضع: "".
    - إذا ظلل الطالب أكثر من دائرة لنفس السؤال، ضع الدائرة الأغمق.
-4. حدد رمز نموذج الامتحان المكتوب أو المظلل (أ أو ب أو ج أو د) إن وجد.
+4. اقرأ رمز نموذج الامتحان (أ أو ب أو ج أو د) فقط لو مطبوع أو مكتوب صراحة في رأس الورقة. لو مش موجود ضع "" ولا تخمّن.
+5. مصفوفة answers لازم يكون فيها ${questionsCount} عنصر بالضبط، عنصر لكل سؤال بالترتيب، وأول عنصر هو السؤال رقم ${firstQuestion}. ضع رقم أول سؤال مطبوع في الصورة في firstQuestionNumber.
+6. confidence رقم من 0 إلى 100 يعبر بصدق عن وضوح الصورة والتظليل. لو الصورة ليست ورقة إجابة أو غير مقروءة، ضع answers فارغة [] وconfidence صفر.
 
 أجب بصيغة JSON حصرية دقيقة مطابقة للهيكل التالي فقط بدون أي markdown tags:
 {
   "studentName": "اسم الطالب المقروء من خط اليد أو فارغ",
   "phone": "رقم الهاتف المقروء إن وجد أو فارغ",
-  "detectedModel": "A أو B أو C أو D",
+  "detectedModel": "A أو B أو C أو D أو فارغ",
+  "firstQuestionNumber": ${firstQuestion},
   "answers": [
     "أ", "ب", "ج"
   ],
@@ -948,37 +967,34 @@ async function recognizeBubbleSheetWithVision({
   "notes": "ملاحظات جودة الصورة والتظليل"
 }`;
 
-      const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
-      const result = await callGeminiVisionAPI(apiKey, prompt, rawBase64, imageMimeType);
-
-      if (result && Array.isArray(result.answers)) {
-        return {
-          studentName: result.studentName || '',
-          phone: result.phone || '',
-          detectedModel: result.detectedModel || modelCode,
-          answers: result.answers.map(a => String(a || '').trim()),
-          confidence: result.confidence || 90,
-          isLiveAI: true
-        };
-      }
-    } catch (err) {
-      console.error('Gemini OMR Recognition failed, falling back:', err);
-    }
+  let result;
+  try {
+    result = await callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType);
+  } catch (err) {
+    console.error('Gemini OMR Recognition failed:', err);
+    throw visionError('VISION_FAILED', err.message);
   }
 
-  // محرك احتياطي عند عدم توفر مفتاح أو صورة غير مقروءة
-  const defaultAnswers = [];
-  for (let i = 0; i < questionsCount; i++) {
-    defaultAnswers.push('');
+  // صفحة تانية من الورقة (أو صفحتين اتصوروا بالعكس)
+  const printedFirst = parseInt(result?.firstQuestionNumber, 10);
+  if (Number.isFinite(printedFirst) && printedFirst !== firstQuestion) {
+    throw visionError('VISION_WRONG_PAGE', `Expected page from ${firstQuestion}, got ${printedFirst}`);
   }
 
+  // قراءة ناقصة أو زائدة تعني إن الإجابات مش على أسئلتها، فلا نصحح بها
+  const answers = Array.isArray(result?.answers) ? result.answers.map(toOptionLetter) : [];
+  const extra = answers.slice(questionsCount);
+  if (answers.length < questionsCount || extra.some(Boolean)) {
+    throw visionError('VISION_UNREADABLE', `Expected ${questionsCount} answers, got ${answers.length}`);
+  }
+
+  const confidence = parseFloat(result.confidence);
   return {
-    studentName: '',
-    phone: '',
-    detectedModel: modelCode,
-    answers: defaultAnswers,
-    confidence: 60,
-    isLiveAI: false
+    studentName: result.studentName || '',
+    phone: result.phone || '',
+    detectedModel: result.detectedModel || '',
+    answers: answers.slice(0, questionsCount),
+    confidence: Number.isFinite(confidence) ? confidence : null
   };
 }
 

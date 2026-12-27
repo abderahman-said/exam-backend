@@ -11,7 +11,11 @@ const {
   createGeneralCode,
   ensureGeneralCode
 } = require('../utils/accessCodes');
+const { getSubscriptionState, countPapersThisMonth, pickByName, firstNamesDiffer } = require('../utils/subscription');
+const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questionsForModel, buildExamModels } = require('../utils/examModels');
 const { gradeEssayWithVision, gradeTextAnswer, extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
+const { AI_KIND, trackAI } = require('../utils/aiUsage');
+const { getPlatformConfig } = require('../utils/platformConfig');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
 // تدعم كتابة: "ب أ ب ج د" أو "1-ب 2-أ 3-ج" أو "A B C D"
@@ -314,45 +318,7 @@ exports.getExamDetails = async (req, res) => {
     }).sort((a, b) => b.wrongRate - a.wrongRate);
 
     // توليد النماذج الأربعة (أ، ب، ج، د) ومفاتيح حلها تلقائياً لمنع الغش في السناتر
-    const baseQuestions = exam.questions || [];
-    const n = baseQuestions.length;
-    const models = {
-      modelA: {
-        label: 'نموذج (أ)',
-        code: 'A',
-        key: baseQuestions.map(q => q.correctAnswer).join(' '),
-        items: baseQuestions.map((q, i) => ({ originalIndex: q.questionIndex, modelIndex: i + 1, answer: q.correctAnswer }))
-      },
-      modelB: {
-        label: 'نموذج (ب)',
-        code: 'B',
-        items: baseQuestions.map((q, i) => {
-          const newIdx = n > 0 ? (i + Math.floor(n / 2)) % n : 0;
-          return { originalIndex: baseQuestions[newIdx].questionIndex, modelIndex: i + 1, answer: baseQuestions[newIdx].correctAnswer };
-        })
-      },
-      modelC: {
-        label: 'نموذج (ج)',
-        code: 'C',
-        items: baseQuestions.map((q, i) => {
-          const newIdx = i % 2 === 0 ? Math.min(i + 1, n - 1) : i - 1;
-          const target = baseQuestions[newIdx] || q;
-          return { originalIndex: target.questionIndex, modelIndex: i + 1, answer: target.correctAnswer };
-        })
-      },
-      modelD: {
-        label: 'نموذج (د)',
-        code: 'D',
-        items: [...baseQuestions].reverse().map((q, i) => ({
-          originalIndex: q.questionIndex,
-          modelIndex: i + 1,
-          answer: q.correctAnswer
-        }))
-      }
-    };
-    models.modelB.key = models.modelB.items.map(it => it.answer).join(' ');
-    models.modelC.key = models.modelC.items.map(it => it.answer).join(' ');
-    models.modelD.key = models.modelD.items.map(it => it.answer).join(' ');
+    const models = buildExamModels(exam.questions || []);
 
     // 1. رصد الشذوذ الإحصائي للأسئلة (Exam Anomaly Detection)
     const examAnomalies = questionStats
@@ -398,6 +364,7 @@ exports.getExamDetails = async (req, res) => {
     return res.json({
       exam: await withGeneralCodeFirst(exam),
       models,
+      sheetPageSize: SHEET_PAGE_SIZE,
       triageQueue,
       examAnomalies,
       analytics: {
@@ -459,50 +426,75 @@ exports.studentJoinExam = async (req, res) => {
       return res.status(400).json({ error: 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان' });
     }
 
-    // تحديد الطالب: من توكن الدخول فقط (لا نثق في studentId القادم من الطلب لأنه قابل للتزوير)
+    // اللي اشتراكه خلص وطلابه أكتر من الباقة المجانية امتحاناته بتقف لحد ما يجدد
+    const subscription = await getSubscriptionState(exam.teacherId);
+    if (!subscription || (subscription.isFree && subscription.overLimit)) {
+      return res.status(403).json({ error: 'الامتحان غير متاح حالياً. يرجى التواصل مع مدرسك.' });
+    }
+
+    // الدخول لطلاب المعلم المعتمدين فقط، لأنهم المحسوبين على سعته المدفوعة
+    const teacherStudents = { status: 'APPROVED', group: { teacherId: exam.teacherId } };
+    const findByPhones = (phones) => {
+      const variants = [...new Set(phones.flatMap(getPhoneVariants))];
+      if (variants.length === 0) return [];
+      return prisma.student.findMany({
+        where: {
+          ...teacherStudents,
+          OR: [
+            { parentPhone: { in: variants } },
+            { studentPhone: { in: variants } },
+            { phone: { in: variants } }
+          ]
+        }
+      });
+    };
+
+    // 1) من توكن الدخول (لا نثق في studentId القادم من الطلب لأنه قابل للتزوير)
     let studentRecord = null;
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
+      let decoded = null;
       try {
-        const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-        if (decoded && decoded.role === 'STUDENT') {
-          studentRecord = await prisma.student.findUnique({ where: { id: decoded.id } });
-        }
+        decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
       } catch (e) {}
-    }
-
-    // دخول بدون حساب: نطابق برقم الهاتف فقط، وداخل مجموعات مدرس هذا الامتحان فقط،
-    // حتى لا تُربط النتيجة بطالب آخر له نفس الاسم عند مدرس مختلف
-    if (!studentRecord && parentPhone) {
-      const phoneVariants = getPhoneVariants(parentPhone);
-      if (phoneVariants.length > 0) {
-        const matches = await prisma.student.findMany({
-          where: {
-            status: 'APPROVED',
-            group: { teacherId: exam.teacherId },
-            OR: [
-              { parentPhone: { in: phoneVariants } },
-              { studentPhone: { in: phoneVariants } },
-              { phone: { in: phoneVariants } }
-            ]
+      if (decoded && decoded.role === 'STUDENT') {
+        studentRecord = await prisma.student.findFirst({ where: { id: decoded.id, ...teacherStudents } });
+        if (!studentRecord) {
+          // نفس الطالب داخل بحسابه عند مدرس آخر: نبحث عن تسجيله عند مدرس هذا الامتحان
+          const account = await prisma.student.findUnique({ where: { id: decoded.id } });
+          if (account) {
+            const matches = await findByPhones([account.phone, account.studentPhone, account.parentPhone]);
+            studentRecord = pickByName(matches, account.name) || (matches.length === 1 ? matches[0] : null);
           }
-        });
-        // نربط فقط لو الاسم المكتوب مطابق (إخوة بنفس رقم ولي الأمر، أو حد كتب رقم طالب تاني)،
-        // ولو مفيش اسم مكتوب وفيه طالب واحد بس بالرقم ده نربطه بيه
-        const typedName = (studentName || '').trim().toLowerCase();
-        studentRecord = typedName
-          ? matches.find(m => m.name.trim().toLowerCase() === typedName) || null
-          : (matches.length === 1 ? matches[0] : null);
+        }
       }
     }
 
-    const studentId = studentRecord ? studentRecord.id : null;
-    let finalStudentName = studentRecord ? studentRecord.name : studentName;
-    let finalParentPhone = parentPhone || (studentRecord ? studentRecord.parentPhone : '');
-
-    if (!finalStudentName) {
-      finalStudentName = isGeneralCode(accessCode) ? 'طالب' : accessCode.studentName;
+    // 2) بدون حساب: رقم الهاتف مع الاسم (إخوة بنفس رقم ولي الأمر، أو حد كتب رقم طالب تاني)،
+    // ولو مفيش اسم مكتوب وفيه طالب واحد بس بالرقم ده نربطه بيه
+    const typedName = (studentName || '').trim();
+    if (!studentRecord && parentPhone) {
+      const matches = await findByPhones([parentPhone]);
+      studentRecord = typedName
+        ? pickByName(matches, typedName)
+        : (matches.length === 1 ? matches[0] : null);
     }
+
+    // 3) الكود الشخصي صادر باسم طالب محدد، فيكفي مع اسمه بدون رقم
+    if (!studentRecord && !isGeneralCode(accessCode) && (!typedName || typedName === accessCode.studentName.trim())) {
+      studentRecord = await prisma.student.findFirst({ where: { ...teacherStudents, name: accessCode.studentName } });
+    }
+
+    if (!studentRecord) {
+      return res.status(403).json({
+        error: 'لم نجدك ضمن طلاب هذا المدرس. اكتب اسمك ورقم الموبايل المسجلين عنده، أو سجّل دخول بحسابك. ولو لسه مش مسجل، اطلب منه يضيفك.',
+        notEnrolled: true
+      });
+    }
+
+    const studentId = studentRecord.id;
+    const finalStudentName = studentRecord.name;
+    const finalParentPhone = parentPhone || studentRecord.parentPhone;
 
     // 🔒 الكود الشخصي مخصص لطالب واحد باسمه، أما الكود العام فيستخدمه كل طلاب المجموعة
     const isPersonalCode = !isGeneralCode(accessCode);
@@ -516,7 +508,7 @@ exports.studentJoinExam = async (req, res) => {
     const attempt = await prisma.examAttempt.create({
       data: {
         examId: exam.id,
-        studentId: studentId || null,
+        studentId,
         studentName: finalStudentName,
         parentPhone: finalParentPhone,
         totalDegree: exam.totalDegree,
@@ -594,6 +586,7 @@ exports.uploadAnswerImage = async (req, res) => {
 
 // تسليم الامتحان وتصحيحه تلقائياً فوراً
 exports.submitExam = async (req, res) => {
+  const trackGrading = (attempt, fn) => trackAI({ kind: AI_KIND.GRADE, teacherId: attempt.exam.teacherId, studentId: attempt.studentId }, fn);
   try {
     const { attemptId } = req.params;
     const { answers = [] } = req.body; // [{ questionId, answerGiven, answerImageUrl }]
@@ -654,14 +647,14 @@ exports.submitExam = async (req, res) => {
           // للتفرقة بين الإجابة التي تؤدي نفس المعنى بألفاظ بديلة وبين الإجابة ذات النص المشابه لكنها خاطئة
           if (!isCorrect && studentAns.length > 0) {
             try {
-              const grading = await gradeTextAnswer({
+              const grading = await trackGrading(attempt, () => gradeTextAnswer({
                 questionText: parsed?.question || q.text,
                 modelAnswer: q.correctAnswer || '',
                 studentAnswer: studentAns,
                 maxDegree: q.degree,
                 subject: attempt.exam.title,
                 studentName: attempt.studentName
-              });
+              }));
 
               if (grading) {
                 earned = Math.min(q.degree, Math.max(0, parseFloat(grading.score) || 0));
@@ -695,7 +688,7 @@ exports.submitExam = async (req, res) => {
                   const imageBase64 = fileBuffer.toString('base64');
                   const ext = path.extname(fullImgPath).toLowerCase();
                   const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';
-                  grading = await gradeEssayWithVision({
+                  grading = await trackGrading(attempt, () => gradeEssayWithVision({
                     questionText: parsed?.question || q.text,
                     modelAnswer: q.correctAnswer || parsed?.steps || '',
                     maxDegree: q.degree,
@@ -703,19 +696,19 @@ exports.submitExam = async (req, res) => {
                     imageMimeType: mimeType,
                     subject: attempt.exam.title,
                     studentName: attempt.studentName
-                  });
+                  }));
                 }
               }
 
               if (!grading && studentAns.length > 0) {
-                grading = await gradeTextAnswer({
+                grading = await trackGrading(attempt, () => gradeTextAnswer({
                   questionText: parsed?.question || q.text,
                   modelAnswer: q.correctAnswer || parsed?.steps || '',
                   studentAnswer: studentAns,
                   maxDegree: q.degree,
                   subject: attempt.exam.title,
                   studentName: attempt.studentName
-                });
+                }));
               }
 
               if (grading) {
@@ -939,10 +932,88 @@ exports.getParentReport = async (req, res) => {
 };
 
 // رصد ورقة بابل شيت ورقية تم تصحيحها بالكاميرا أو المسح الضوئي (OMR Scanner API)
+const VISION_ERRORS = {
+  VISION_NOT_CONFIGURED: [503, 'خدمة قراءة الورق غير مفعّلة على الخادم. الورقة لم تُسجل.'],
+  VISION_FAILED: [503, 'خدمة قراءة الورق مش متاحة دلوقتي. الورقة لم تُسجل، جرّب تاني بعد شوية.'],
+  VISION_UNREADABLE: [422, 'الصورة مش واضحة كفاية لقراءة كل الأسئلة. الورقة لم تُسجل، صوّرها تاني في إضاءة كويسة والورقة كاملة في الإطار.'],
+  VISION_WRONG_PAGE: [422, 'الصورة دي مش للصفحة المطلوبة. الورقة لم تُسجل، صوّر الصفحات بالترتيب.']
+};
+
+function parseSheetImage(image, fallbackMime) {
+  const [, mime, data] = String(image).match(/^data:(.*?);base64,(.*)$/s) || [];
+  return { imageBase64: data || String(image), imageMimeType: mime || fallbackMime };
+}
+
+// قراءة كل صفحات ورقة الطالب ودمجها كورقة واحدة
+async function readSheetPages(images, questionsCount, fallbackMime) {
+  const pages = sheetPages(questionsCount);
+  const results = await Promise.all(pages.map(async ({ from, to }, i) => {
+    try {
+      return await recognizeBubbleSheetWithVision({
+        ...parseSheetImage(images[i], fallbackMime),
+        firstQuestion: from,
+        lastQuestion: to
+      });
+    } catch (err) {
+      err.page = i + 1;
+      throw err;
+    }
+  }));
+
+  const confidences = results.map(r => r.confidence).filter(c => c !== null);
+  return {
+    studentName: results.map(r => r.studentName).find(Boolean) || '',
+    phone: results.map(r => r.phone).find(Boolean) || '',
+    detectedModels: [...new Set(results.map(r => normalizeModelCode(r.detectedModel)).filter(Boolean))],
+    answers: results.flatMap(r => r.answers),
+    confidence: confidences.length > 0 ? Math.min(...confidences) : null,
+    blankPages: results.flatMap((r, i) => (r.answers.every(a => !a) ? [i + 1] : [])),
+    namesDiffer: results.some(r => firstNamesDiffer(results[0].studentName, r.studentName))
+  };
+}
+
+// تسجيل نتيجة القراءة لقياس الدقة. فشل التسجيل لا يوقف التصحيح
+async function logScanReading(data) {
+  try {
+    return (await prisma.scanReading.create({ data })).id;
+  } catch (err) {
+    console.error('Scan reading log failed:', err.message);
+    return null;
+  }
+}
+
+// المعلم راجع القراءة: نعد الإجابات اللي صلّحها
+async function logScanReview({ readingId, teacherId, examId, answers }) {
+  if (!readingId) return;
+  try {
+    const reading = await prisma.scanReading.findFirst({
+      where: { id: String(readingId), teacherId, examId, outcome: 'PENDING' }
+    });
+    if (!reading || !Array.isArray(reading.answers)) return;
+    await prisma.scanReading.update({
+      where: { id: reading.id },
+      data: {
+        outcome: 'REVIEWED',
+        correctedAnswers: reading.answers.filter((a, i) => (a || '') !== String(answers[i] || '').trim()).length
+      }
+    });
+  } catch (err) {
+    console.error('Scan review log failed:', err.message);
+  }
+}
+
+// أقل من كده نطلب من المعلم يراجع القراءة قبل التسجيل
+const MIN_SCAN_CONFIDENCE = 70;
+
 exports.omrScanSubmit = async (req, res) => {
   try {
     const { id } = req.params;
-    let { studentName, parentPhone, answers = [], modelCode = 'A', imageBase64, imageMimeType = 'image/jpeg' } = req.body;
+    let { studentName, parentPhone, answers = [], modelCode = 'A', confirmed = false, readingId, images, imageBase64, imageMimeType = 'image/jpeg' } = req.body;
+
+    const paperModel = normalizeModelCode(modelCode);
+    if (!paperModel) {
+      return res.status(400).json({ error: 'نموذج الورقة غير صالح' });
+    }
 
     if (req.file) {
       const fileBuffer = fs.readFileSync(req.file.path);
@@ -961,37 +1032,93 @@ exports.omrScanSubmit = async (req, res) => {
       return res.status(404).json({ error: 'الامتحان غير موجود' });
     }
 
-    const questions = exam.questions;
+    // الأسئلة بترتيب ورقة النموذج: إجابة رقم 1 في الورقة تخص أول سؤال في ترتيب النموذج
+    const questions = questionsForModel(exam.questions, paperModel);
     let visionResult = null;
 
+    // صورة لكل صفحة بالترتيب (imageBase64 للورق اللي صفحة واحدة)
+    const sheetImages = Array.isArray(images) && images.length > 0 ? images : (imageBase64 ? [imageBase64] : []);
+    const pagesCount = sheetPages(questions.length).length;
+
+    const scanLog = { teacherId: req.user.id, examId: exam.id, questionCount: questions.length };
+
     // فحص بصري حقيقي بالذكاء الاصطناعي إذا كانت هناك صورة من الكاميرا
-    if (imageBase64) {
-      if (imageBase64.includes('base64,')) {
-        const parts = imageBase64.split('base64,');
-        imageBase64 = parts[1];
-        const match = parts[0].match(/data:(.*?);/);
-        if (match) imageMimeType = match[1];
+    if (sheetImages.length > 0) {
+      if (sheetImages.length !== pagesCount) {
+        return res.status(400).json({
+          error: `ورقة الامتحان ده ${pagesCount} صفحات، ووصل ${sheetImages.length}. صوّر كل الصفحات بالترتيب. الورقة لم تُسجل.`,
+          pagesCount
+        });
       }
 
-      visionResult = await recognizeBubbleSheetWithVision({
-        imageBase64,
-        imageMimeType,
-        questionsCount: questions.length,
-        modelCode
-      });
-
-      if (visionResult && Array.isArray(visionResult.answers) && visionResult.answers.length > 0) {
-        answers = visionResult.answers;
-        if ((!studentName || !studentName.trim()) && visionResult.studentName) {
-          studentName = visionResult.studentName;
-        }
-        if ((!parentPhone || !parentPhone.trim()) && visionResult.phone) {
-          parentPhone = visionResult.phone;
-        }
-        if (visionResult.detectedModel) {
-          modelCode = visionResult.detectedModel;
-        }
+      const { paperLimit } = req.subscription;
+      if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
+        return res.status(403).json({
+          error: `خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح، أو استنى أول الشهر الجاي. الورقة لم تُسجل.`,
+          paperLimitReached: true
+        });
       }
+
+      try {
+        visionResult = await trackAI(
+          { kind: AI_KIND.OMR, teacherId: req.user.id },
+          () => readSheetPages(sheetImages, questions.length, imageMimeType)
+        );
+      } catch (err) {
+        const [status, error] = VISION_ERRORS[err.code] || VISION_ERRORS.VISION_FAILED;
+        if (err.code !== 'VISION_NOT_CONFIGURED') {
+          await logScanReading({ ...scanLog, outcome: status === 422 ? 'FAILED' : 'ERROR' });
+        }
+        return res.status(status).json({
+          error: pagesCount > 1 && status === 422 ? `صفحة ${err.page}: ${error}` : error,
+          scanFailed: true,
+          failedPage: status === 422 ? err.page : null
+        });
+      }
+
+      answers = visionResult.answers;
+      if (!studentName || !studentName.trim()) studentName = visionResult.studentName;
+      if (!parentPhone || !parentPhone.trim()) parentPhone = visionResult.phone;
+
+      // قراءة مشكوك فيها: لا نسجل درجة قبل ما المعلم يراجعها
+      const reasons = [];
+      const detectedModel = visionResult.detectedModels.find(m => m !== paperModel);
+      if (visionResult.detectedModels.length > 1) {
+        reasons.push('صفحات الورقة مكتوب عليها نماذج مختلفة، اتأكد إنها لنفس الطالب');
+      } else if (detectedModel) {
+        reasons.push(`مكتوب على الورقة نموذج (${MODEL_LABELS[detectedModel]}) وانت مختار نموذج (${MODEL_LABELS[paperModel]})`);
+      }
+      if (visionResult.namesDiffer) {
+        reasons.push('اسم الطالب مختلف بين الصفحات، اتأكد إنها لنفس الطالب');
+      }
+      if (answers.every(a => !a)) {
+        reasons.push('مفيش أي تظليل مقروء في الورقة');
+      } else if (visionResult.blankPages.length > 0) {
+        reasons.push(`مفيش أي تظليل مقروء في صفحة ${visionResult.blankPages.join(' و')}`);
+      } else if (visionResult.confidence !== null && visionResult.confidence < MIN_SCAN_CONFIDENCE) {
+        reasons.push('الصورة مش واضحة كفاية');
+      }
+      const doubtful = reasons.length > 0;
+      const { pilotMode } = await getPlatformConfig();
+      if (!doubtful && pilotMode) {
+        reasons.push('فترة التجربة: قارن الإجابات بالورقة وصلّح أي غلط، علشان نقيس دقة القراءة');
+      }
+      if (reasons.length > 0) {
+        return res.json({
+          needsConfirmation: true,
+          readingId: await logScanReading({ ...scanLog, outcome: 'PENDING', doubtful, answers }),
+          reasons,
+          reading: {
+            studentName: studentName || '',
+            parentPhone: parentPhone || '',
+            modelCode: visionResult.detectedModels.length === 1 ? visionResult.detectedModels[0] : paperModel,
+            answers
+          }
+        });
+      }
+    } else if (!Array.isArray(answers) || answers.length !== questions.length || (!confirmed && answers.every(a => !a))) {
+      // بدون صورة لازم تيجي الإجابات كاملة، وإلا الورقة تتسجل صفر بالغلط
+      return res.status(400).json({ error: 'صوّر ورقة الإجابة أو اختار صورتها الأول. الورقة لم تُسجل.' });
     }
 
     const name = (studentName && studentName.trim()) 
@@ -1004,7 +1131,7 @@ exports.omrScanSubmit = async (req, res) => {
     const answersBreakdown = [];
 
     questions.forEach((q, idx) => {
-      const studentAns = (answers[idx] || '').trim();
+      const studentAns = String(answers[idx] || '').trim();
       const normStudent = normalizeArabicText(studentAns);
       const normCorrect = normalizeArabicText(q.correctAnswer);
       const isCorrect = Boolean(normStudent && normCorrect && (normStudent === normCorrect));
@@ -1019,7 +1146,8 @@ exports.omrScanSubmit = async (req, res) => {
       });
 
       answersBreakdown.push({
-        questionIndex: q.questionIndex,
+        questionIndex: idx + 1, // رقم السؤال في ورقة الطالب
+        originalIndex: q.questionIndex,
         studentAnswer: studentAns || 'فارغ',
         correctAnswer: q.correctAnswer,
         isCorrect,
@@ -1049,6 +1177,12 @@ exports.omrScanSubmit = async (req, res) => {
       });
     }
 
+    if (visionResult) {
+      await logScanReading({ ...scanLog, outcome: 'AUTO', answers });
+    } else {
+      await logScanReview({ readingId, teacherId: req.user.id, examId: exam.id, answers });
+    }
+
     const percentage = exam.totalDegree > 0 ? Math.round((score / exam.totalDegree) * 100) : 0;
 
     return res.status(201).json({
@@ -1062,8 +1196,8 @@ exports.omrScanSubmit = async (req, res) => {
         percentage
       },
       answersBreakdown,
-      modelCode,
-      isLiveAI: visionResult?.isLiveAI || false
+      modelCode: paperModel,
+      isLiveAI: Boolean(visionResult)
     });
   } catch (err) {
     console.error('OMR scan submit error:', err);
@@ -1109,7 +1243,7 @@ exports.aiGradeEssay = async (req, res) => {
         if (match) imageMimeType = match[1];
       }
 
-      grading = await gradeEssayWithVision({
+      grading = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeEssayWithVision({
         questionText,
         modelAnswer,
         maxDegree,
@@ -1117,16 +1251,16 @@ exports.aiGradeEssay = async (req, res) => {
         imageMimeType,
         subject,
         studentName
-      });
+      }));
     } else {
-      grading = await gradeTextAnswer({
+      grading = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeTextAnswer({
         questionText,
         modelAnswer,
         studentAnswer: studentAnswer.trim(),
         maxDegree,
         subject,
         studentName
-      });
+      }));
     }
 
     return res.json({
@@ -1169,7 +1303,10 @@ exports.aiExtractQuestions = async (req, res) => {
       if (match) imageMimeType = match[1];
     }
 
-    const result = await extractQuestionsFromPaper({ imageBase64, imageMimeType });
+    const result = await trackAI(
+      { kind: AI_KIND.EXTRACT, teacherId: req.user.id },
+      () => extractQuestionsFromPaper({ imageBase64, imageMimeType })
+    );
     return res.json({
       success: true,
       message: 'تم استخراج وتوليد أسئلة الامتحان بنجاح بالذكاء الاصطناعي! ⚡',

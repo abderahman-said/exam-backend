@@ -1,16 +1,24 @@
 const prisma = require('../prisma');
+const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription } = require('../utils/subscription');
+const { getPlatformConfig } = require('../utils/platformConfig');
 
-// جلب تفاصيل عمولة المنصة (10% عن كل طالب) واشتراك المعلم
+// الأسعار المعروضة في الصفحة الرئيسية (من غير تسجيل دخول)
+exports.getPublicPlans = async (req, res) => {
+  try {
+    const { plans, freeStudents, freePapers, aiMonthlyLimit } = await getPlatformConfig();
+    return res.json({ plans, freeStudents, freePapers, aiMonthlyLimit });
+  } catch (err) {
+    console.error('Public plans error:', err);
+    return res.status(500).json({ error: 'فشل جلب الأسعار' });
+  }
+};
+
+// اشتراك المعلم: باقته الحالية، والباقات المتاحة بسعر كل واحدة بالنسبة له
 exports.getTeacherSubscription = async (req, res) => {
   try {
     const teacher = await prisma.teacher.findUnique({
       where: { id: req.user.id },
       include: {
-        groups: {
-          include: {
-            _count: { select: { students: true } }
-          }
-        },
         payments: {
           orderBy: { createdAt: 'desc' }
         }
@@ -21,10 +29,10 @@ exports.getTeacherSubscription = async (req, res) => {
       return res.status(404).json({ error: 'المعلم غير موجود' });
     }
 
-    // إجمالي الطلاب المسجلين
-    const activeStudentsCount = teacher.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
+    // الطلاب المعتمدون (نفس الحسبة المستخدمة في فحص السعة والتجديد)
+    const activeStudentsCount = await countActiveStudents(teacher.id);
     
-    // جلب إعدادات المنصة الرسمية (حسابات التحصيل ونسبة العمولة)
+    // جلب إعدادات المنصة الرسمية (حسابات التحصيل)
     let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
     if (!settings) {
       settings = await prisma.systemSetting.create({
@@ -37,21 +45,10 @@ exports.getTeacherSubscription = async (req, res) => {
       });
     }
 
-    const commissionPercent = settings.commissionRate || 10.0;
-    const commissionRate = commissionPercent / 100.0;
-    const studentSubscriptionFee = teacher.pricePerStudent || 50.0; // اشتراك الطالب
-    const platformCommissionPerStudent = studentSubscriptionFee * commissionRate;
-    
-    // إجمالي دخل المعلم من الطلاب (100%)
-    const totalStudentRevenue = activeStudentsCount * studentSubscriptionFee;
-    
-    // نصيب المعلم الصافي
-    const teacherNetRevenue = totalStudentRevenue * (1 - commissionRate);
-    
-    // مستحقات المنصة الواجب سدادها
-    const platformDueEGP = activeStudentsCount * platformCommissionPerStudent;
-
-    const studentLimit = teacher.studentLimit || 30;
+    const [config, hasPaid] = await Promise.all([getPlatformConfig(), hasPaidSubscription(teacher.id)]);
+    const isExpired = isSubscriptionExpired(teacher);
+    const isFree = isOnFreePlan(teacher);
+    const studentLimit = studentLimitOf(teacher, config);
     const availableStudentQuota = Math.max(0, studentLimit - activeStudentsCount);
 
     // تجهيز قنوات السداد الرسمية للمنصة ديناميكياً من إعدادات الأدمن
@@ -73,19 +70,34 @@ exports.getTeacherSubscription = async (req, res) => {
       });
     }
 
+    const plans = config.plans.map(plan => ({
+      ...plan,
+      ...quotePlan(teacher, plan, config.plans, hasPaid),
+      isCurrent: hasPaid && !isExpired && plan.students === studentLimit,
+      tooSmall: plan.students < activeStudentsCount
+    }));
+
     return res.json({
       subscription: {
-        status: teacher.subscriptionStatus, // "TRIAL", "ACTIVE", "EXPIRED"
+        teacher: { name: teacher.name, phone: teacher.phone, centerName: teacher.centerName || '' },
+        paymentChannel: config.paymentChannel,
+        whatsappNumber: config.whatsappNumber,
+        plans,
+        hasPaid,
+        isFree, // على الباقة المجانية: جديد، أو شهره المجاني أو اشتراكه خلص
+        freePapers: config.freePapers,
+        papersUsed: isFree ? await countPapersThisMonth(teacher.id) : null,
+        aiMonthlyLimit: isFree ? 0 : config.aiMonthlyLimit,
+        status: teacher.subscriptionStatus, // "FREE", "TRIAL", "ACTIVE", "EXPIRED"
         expiresAt: teacher.subscriptionExpiresAt,
+        isExpired,
+        daysLeft: teacher.subscriptionExpiresAt && !isFree ? Math.max(0, Math.ceil(daysUntil(teacher.subscriptionExpiresAt))) : null,
+        inGrace: isExpired && !isFree, // خلص بس لسه في المهلة، وكل حاجة شغالة
+        graceEndsAt: isExpired && !isFree ? new Date(teacher.subscriptionExpiresAt.getTime() + GRACE_DAYS * DAY_MS) : null,
         activeStudentsCount,
         studentLimit,
         availableStudentQuota,
-        studentSubscriptionFee,
-        commissionRate: commissionPercent,
-        platformCommissionPerStudent,
-        totalStudentRevenue,
-        teacherNetRevenue,
-        platformDueEGP,
+        studentSubscriptionFee: teacher.pricePerStudent || 50.0, // اللي الطالب بيدفعه للمعلم
         paymentOptions,
         invoices: teacher.payments,
         // حسابات المعلم الخاصة لاستلام مصاريفه من الطلاب
@@ -102,10 +114,15 @@ exports.getTeacherSubscription = async (req, res) => {
   }
 };
 
-// تقديم إشعار تحويل عمولة المنصة لشحن رصيد طلاب إضافي (يدخل قيد المراجعة PENDING)
+// إشعار تحويل سعر باقة (يدخل قيد المراجعة PENDING). متاح فقط لما طريقة الاشتراك تكون TRANSFER
 exports.submitPayment = async (req, res) => {
   try {
-    const { paymentMethod = 'INSTAPAY', transactionRef, studentCount = 30 } = req.body;
+    const { paymentMethod = 'INSTAPAY', transactionRef, planStudents } = req.body;
+
+    const config = await getPlatformConfig();
+    if (config.paymentChannel !== 'TRANSFER') {
+      return res.status(409).json({ error: 'الاشتراك حالياً عن طريق واتساب. اختار الباقة وكلّمنا من صفحة «الاشتراك».' });
+    }
 
     if (!transactionRef) {
       return res.status(400).json({ error: 'يرجى إدخال رقم المعاملة أو رقم الموبايل المحول منه' });
@@ -119,23 +136,35 @@ exports.submitPayment = async (req, res) => {
       return res.status(404).json({ error: 'المعلم غير موجود' });
     }
 
-    const numStudents = Math.max(1, parseInt(studentCount) || 30);
-    const studentSubscriptionFee = teacher.pricePerStudent || 50.0;
+    const plan = config.plans.find(p => p.students === Number(planStudents));
+    if (!plan) {
+      return res.status(400).json({ error: 'اختار باقة من الباقات المتاحة' });
+    }
 
-    let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
-    const commissionPercent = (settings && settings.commissionRate) || 10.0;
-    const commissionRate = commissionPercent / 100.0;
-    const commissionPerStudent = studentSubscriptionFee * commissionRate;
-    
-    // قيمة عمولة المنصة المحولة لشحن هؤلاء الطلاب
-    const amount = parseFloat((numStudents * commissionPerStudent).toFixed(2));
+    const activeStudents = await countActiveStudents(teacher.id);
+    if (plan.students < activeStudents) {
+      return res.status(400).json({
+        error: `الباقة دي أصغر من عدد طلابك الحاليين (${activeStudents} طالب).`,
+        minStudentCount: activeStudents
+      });
+    }
+
+    // طلب واحد تحت المراجعة في المرة، حتى لا يلغي اعتماد التجديد زيادة اتدفعت قبله
+    const pendingPayment = await prisma.subscriptionPayment.findFirst({
+      where: { teacherId: teacher.id, status: 'PENDING' }
+    });
+    if (pendingPayment) {
+      return res.status(409).json({ error: 'عندك طلب تحويل لسه تحت المراجعة. استنى اعتماده قبل ما تبعت طلب جديد.' });
+    }
+
+    const quote = quotePlan(teacher, plan, config.plans, await hasPaidSubscription(teacher.id));
 
     const payment = await prisma.subscriptionPayment.create({
       data: {
         teacherId: teacher.id,
-        amount,
-        studentCount: numStudents,
-        periodMonths: 1,
+        amount: quote.amount,
+        studentCount: quote.studentCount,
+        periodMonths: quote.periodMonths,
         paymentMethod: paymentMethod === 'VODAFONE_CASH' ? 'VODAFONE_CASH' : 'INSTAPAY',
         transactionRef: transactionRef.trim(),
         status: 'PENDING', // قيد المراجعة والاعتماد من صاحب المنصة
@@ -144,7 +173,7 @@ exports.submitPayment = async (req, res) => {
     });
 
     return res.status(201).json({
-      message: `تم إرسال طلب الشحن بنجاح بإجمالي عمولة (${amount} ج.م)! الطلب الآن قيد المراجعة والتحقق بواسطة إدارة المنصة وسيتم تفعيل رصيدك فور اعتماد التحويل. ⏳`,
+      message: `وصلنا طلب ${quote.kind === PAYMENT_KIND.TOPUP ? 'ترقية الباقة' : 'الاشتراك'} (${quote.amount} ج.م). الباقة هتتفعّل بعد مراجعة التحويل.`,
       payment,
       pending: true
     });
@@ -196,12 +225,9 @@ exports.updateTeacherPricing = async (req, res) => {
       data: { pricePerStudent: fee }
     });
 
-    const commission = (fee * 0.10).toFixed(1);
-
     return res.json({
-      message: `تم تحديث سعر اشتراك الطالب إلى ${fee} ج.م (عمولة المنصة 10% = ${commission} ج.م)`,
-      pricePerStudent: teacher.pricePerStudent,
-      platformCommissionPerStudent: fee * 0.10
+      message: `تم تحديث اشتراك الطالب إلى ${fee} ج.م`,
+      pricePerStudent: teacher.pricePerStudent
     });
   } catch (err) {
     console.error('Update pricing error:', err);

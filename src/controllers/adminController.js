@@ -1,6 +1,12 @@
 const prisma = require('../prisma');
+const { DAY_MS, daysUntil, PAYMENT_KIND, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
+const { getPlatformConfig, parseConfigPatch, savePlatformConfig, isMissingTable } = require('../utils/platformConfig');
+const { AI_KIND, costEGP } = require('../utils/aiUsage');
 
-// إحصائيات المنصة الكبرى لصاحب المشروع (حساب دقيق 100% لنسبة الـ 10% لكل طالب)
+// نتابع المعلم من أسبوع قبل ميعاد الانتهاء لحد شهر بعده
+const FOLLOW_UP_DAYS = { before: 7, after: 30 };
+
+// إحصائيات المنصة لصاحب المشروع
 exports.getPlatformStats = async (req, res) => {
   try {
     const [
@@ -13,47 +19,25 @@ exports.getPlatformStats = async (req, res) => {
       teachers
     ] = await Promise.all([
       prisma.teacher.count(),
-      prisma.student.count(),
+      prisma.student.count({ where: { status: 'APPROVED' } }),
       prisma.exam.count(),
       prisma.examAttempt.count(),
       prisma.subscriptionPayment.findMany({
         where: { status: 'APPROVED' },
-        select: { amount: true }
+        select: { amount: true, teacherId: true, approvedAt: true }
       }),
       prisma.subscriptionPayment.findMany({
         where: { status: 'PENDING' },
         select: { amount: true }
       }),
       prisma.teacher.findMany({
-        include: {
-          groups: {
-            include: {
-              _count: { select: { students: true } }
-            }
-          }
-        }
+        select: { id: true, subscriptionStatus: true, subscriptionExpiresAt: true }
       })
     ]);
 
-    // 1. إجمالي العمولات المحصلة كاش لصاحب المنصة
-    const totalCollectedCommission = approvedPayments.reduce((sum, p) => sum + p.amount, 0);
-
-    // 2. العمولات المعلقة بانتظار المراجعة والاعتماد
-    const pendingCommission = pendingPayments.reduce((sum, p) => sum + p.amount, 0);
-
-    // 3. حساب حجم التداول المالي الإجمالي (GMV) وعمولة المنصة الشهرية المتوقعة (10%) ديناميكياً من كل مدرس
-    let grossMarketVolume = 0;
-    let expectedMonthlyCommission = 0;
-
-    teachers.forEach(t => {
-      const teacherStudentCount = t.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
-      const studentFee = t.pricePerStudent || 50.0;
-      const teacherGMV = teacherStudentCount * studentFee; // 100%
-      const teacherCommission = teacherGMV * 0.10; // 10% نصيب المنصة
-
-      grossMarketVolume += teacherGMV;
-      expectedMonthlyCommission += teacherCommission;
-    });
+    const sum = (payments) => payments.reduce((total, p) => total + p.amount, 0);
+    const monthAgo = new Date(Date.now() - 30 * DAY_MS);
+    const paidIds = new Set(approvedPayments.map(p => p.teacherId));
 
     return res.json({
       stats: {
@@ -61,11 +45,10 @@ exports.getPlatformStats = async (req, res) => {
         totalStudents: studentCount,
         totalExams: examCount,
         totalAttempts: attemptCount,
-        grossMarketVolumeEGP: grossMarketVolume,
-        totalCollectedCommissionEGP: totalCollectedCommission,
-        pendingCommissionEGP: pendingCommission,
-        expectedMonthlyCommissionEGP: expectedMonthlyCommission,
-        commissionRate: 10 // 10%
+        payingTeachers: teachers.filter(t => paidIds.has(t.id) && !isSubscriptionExpired(t)).length,
+        revenueLast30DaysEGP: sum(approvedPayments.filter(p => p.approvedAt >= monthAgo)),
+        totalRevenueEGP: sum(approvedPayments),
+        pendingRevenueEGP: sum(pendingPayments)
       }
     });
   } catch (err) {
@@ -74,14 +57,16 @@ exports.getPlatformStats = async (req, res) => {
   }
 };
 
-// كشف المعلمين والعمولات المستحقة (10%)
+// كشف المعلمين وباقاتهم، مع سعر كل باقة لكل معلم
 exports.getAllTeachers = async (req, res) => {
   try {
+    const config = await getPlatformConfig();
+    const { plans } = config;
     const teachers = await prisma.teacher.findMany({
       include: {
         groups: {
           include: {
-            _count: { select: { students: true } }
+            _count: { select: { students: { where: { status: 'APPROVED' } } } }
           }
         },
         _count: {
@@ -89,7 +74,7 @@ exports.getAllTeachers = async (req, res) => {
         },
         payments: {
           orderBy: { createdAt: 'desc' },
-          take: 1
+          select: { status: true, periodMonths: true }
         }
       },
       orderBy: { createdAt: 'desc' }
@@ -97,31 +82,206 @@ exports.getAllTeachers = async (req, res) => {
 
     const formatted = teachers.map(t => {
       const studentCount = t.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
-      const studentFee = t.pricePerStudent || 50;
-      const totalCollectedFromStudents = studentCount * studentFee; // 100%
-      const teacherShare = totalCollectedFromStudents * 0.90; // 90% للمعلم
-      const platformDueCommission = totalCollectedFromStudents * 0.10; // 10% للمنصة (5 ج/طالب)
+      const hasPaid = t.payments.some(p => p.status === 'APPROVED' && p.periodMonths >= 1);
+      const isFree = isOnFreePlan(t);
+      const daysLeft = t.subscriptionExpiresAt ? daysUntil(t.subscriptionExpiresAt) : null;
+      const quotes = plans.map(plan => ({ ...plan, ...quotePlan(t, plan, plans, hasPaid) }));
+      const fits = quotes.filter(p => p.students >= studentCount);
 
       return {
         id: t.id,
         name: t.name,
         phone: t.phone,
         centerName: t.centerName,
-        subscriptionStatus: t.subscriptionStatus,
         subscriptionExpiresAt: t.subscriptionExpiresAt,
+        planState: isFree ? (hasPaid ? 'EXPIRED' : 'FREE') : isSubscriptionExpired(t) ? 'GRACE' : hasPaid ? 'PAID' : 'TRIAL',
+        hasPaid,
+        needsFollowUp: daysLeft !== null && daysLeft <= FOLLOW_UP_DAYS.before && daysLeft >= -FOLLOW_UP_DAYS.after,
+        hasPendingPayment: t.payments.some(p => p.status === 'PENDING'),
         studentCount,
+        studentLimit: studentLimitOf(t, config),
         examCount: t._count.exams,
-        studentFee,
-        totalCollectedFromStudents,
-        teacherShare,
-        platformDueCommission,
-        lastPayment: t.payments[0] || null
+        plans: quotes,
+        // الباقة المقترحة للتجديد: باقته نفسها لو لسه مكفية طلابه، أو أصغر باقة تكفيهم
+        suggestedPlan: (hasPaid && fits.find(p => p.students === t.studentLimit)) || fits[0] || null
       };
     });
+    // المحتاجين متابعة الأول، والأقرب انتهاءً قبل غيره
+    formatted.sort((a, b) => b.needsFollowUp - a.needsFollowUp
+      || (a.needsFollowUp ? a.subscriptionExpiresAt - b.subscriptionExpiresAt : 0));
 
     return res.json({ teachers: formatted });
   } catch (err) {
+    console.error('Admin teachers error:', err);
     return res.status(500).json({ error: 'فشل جلب قائمة المعلمين' });
+  }
+};
+
+// تفعيل باقة لمعلم اتفق ودفع على واتساب. بتتسجل كدفعة معتمدة علشان تظهر في الدخل ونسبة التجديد
+// { planStudents, amount } باقة من القائمة (amount للتأكد إن السعر ماتغيرش) | { customStudents, amount } سعر خاص لمدة شهر
+exports.activatePlan = async (req, res) => {
+  try {
+    const { planStudents, customStudents, note } = req.body;
+    const amount = Number(req.body.amount);
+
+    const teacher = await prisma.teacher.findUnique({ where: { id: req.params.id } });
+    if (!teacher) {
+      return res.status(404).json({ error: 'المعلم غير موجود' });
+    }
+
+    let quote;
+    if (customStudents !== undefined) {
+      const students = Number(customStudents);
+      if (!Number.isInteger(students) || students < 1 || !Number.isFinite(amount) || amount < 0) {
+        return res.status(400).json({ error: 'اكتب عدد طلاب ومبلغ صحيحين' });
+      }
+      quote = { periodMonths: 1, studentCount: students, amount };
+    } else {
+      const { plans } = await getPlatformConfig();
+      const plan = plans.find(p => p.students === Number(planStudents));
+      if (!plan) {
+        return res.status(400).json({ error: 'اختار باقة من القائمة' });
+      }
+      quote = quotePlan(teacher, plan, plans, await hasPaidSubscription(teacher.id));
+      if (quote.amount !== amount) {
+        return res.status(409).json({ error: `المبلغ المطلوب بقى ${quote.amount} ج.م. حدّث الصفحة وراجع قبل التفعيل.` });
+      }
+    }
+
+    const newLimit = quote.periodMonths === 0 ? teacher.studentLimit + quote.studentCount : quote.studentCount;
+    const activeStudents = await countActiveStudents(teacher.id);
+    if (newLimit < activeStudents) {
+      return res.status(400).json({ error: `المعلم عنده ${activeStudents} طالب، والباقة دي أصغر من كده.` });
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      // قفل صف المعلم، علشان ضغطتين ورا بعض ما يفعّلوش شهرين
+      await tx.$queryRaw`SELECT id FROM "Teacher" WHERE id = ${teacher.id} FOR UPDATE`;
+
+      const pending = await tx.subscriptionPayment.findFirst({ where: { teacherId: teacher.id, status: 'PENDING' } });
+      if (pending) return { error: 'المعلم ده عنده تحويل منتظر المراجعة. اعتمده أو ارفضه الأول.' };
+
+      const justActivated = await tx.subscriptionPayment.findFirst({
+        where: { teacherId: teacher.id, status: 'APPROVED', approvedAt: { gte: new Date(Date.now() - 60 * 1000) } }
+      });
+      if (justActivated) return { error: 'الباقة لسه متفعّلة من أقل من دقيقة. حدّث الصفحة واتأكد قبل ما تفعّل تاني.' };
+
+      const payment = await tx.subscriptionPayment.create({
+        data: {
+          teacherId: teacher.id,
+          amount: quote.amount,
+          studentCount: quote.studentCount,
+          periodMonths: quote.periodMonths,
+          paymentMethod: 'WHATSAPP',
+          transactionRef: String(note || '').trim() || null,
+          status: 'APPROVED',
+          approvedAt: new Date()
+        }
+      });
+      return { payment, teacher: await applyPayment(tx, payment) };
+    });
+
+    if (result.error) {
+      return res.status(409).json({ error: result.error });
+    }
+
+    return res.status(201).json({
+      message: `تم تفعيل الباقة لـ ${teacher.name}: لحد ${result.teacher.studentLimit} طالب، حتى ${result.teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG')}.`,
+      payment: result.payment
+    });
+  } catch (err) {
+    console.error('Activate plan error:', err);
+    return res.status(500).json({ error: 'فشل تفعيل الباقة' });
+  }
+};
+
+// أرقام التجربة: دقة قراءة الورق، تكلفة الـ AI لكل طالب، ونسبة التجديد
+exports.getPilotMetrics = async (req, res) => {
+  try {
+    const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
+    const createdAt = { gte: new Date(Date.now() - days * DAY_MS) };
+
+    const [config, readings, usage, teachers] = await Promise.all([
+      getPlatformConfig(),
+      prisma.scanReading.groupBy({
+        by: ['teacherId', 'outcome', 'doubtful'],
+        where: { createdAt },
+        _count: { _all: true },
+        _sum: { questionCount: true, correctedAnswers: true }
+      }),
+      prisma.aiUsage.groupBy({
+        by: ['teacherId', 'kind'],
+        where: { createdAt },
+        _sum: { inputTokens: true, outputTokens: true }
+      }),
+      prisma.teacher.findMany({
+        select: {
+          id: true, name: true, centerName: true, subscriptionStatus: true, subscriptionExpiresAt: true,
+          payments: { where: { status: 'APPROVED', periodMonths: { gte: 1 } }, select: { id: true } },
+          groups: { select: { _count: { select: { students: { where: { status: 'APPROVED' } } } } } }
+        }
+      })
+    ]);
+
+    const summarize = (readingRows, usageRows, students) => {
+      const count = (match) => readingRows.filter(match).reduce((n, r) => n + r._count._all, 0);
+      const reviewed = readingRows.filter(r => r.outcome === 'REVIEWED');
+      const reviewedAnswers = reviewed.reduce((n, r) => n + r._sum.questionCount, 0);
+      const corrected = reviewed.reduce((n, r) => n + r._sum.correctedAnswers, 0);
+      const cost = (rows) => rows.reduce((n, r) => n + costEGP(r._sum, config), 0);
+
+      // ورق وصل للقراءة فعلاً (من غير أعطال الخدمة)
+      const papers = count(r => r.outcome !== 'ERROR');
+      const aiCost = cost(usageRows);
+      return {
+        papers,
+        clearRate: papers > 0 ? count(r => r.outcome !== 'ERROR' && r.outcome !== 'FAILED' && !r.doubtful) / papers : null,
+        failed: count(r => r.outcome === 'FAILED'),
+        serviceErrors: count(r => r.outcome === 'ERROR'),
+        reviewedPapers: count(r => r.outcome === 'REVIEWED'),
+        accuracy: reviewedAnswers > 0 ? 1 - corrected / reviewedAnswers : null,
+        aiCostEGP: aiCost,
+        scanCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.OMR)),
+        chatCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.CHAT || r.kind === AI_KIND.EXPLAIN)),
+        students,
+        aiCostPerStudentEGP: students > 0 ? aiCost / students : null
+      };
+    };
+
+    const rows = teachers.map(t => {
+      const students = t.groups.reduce((n, g) => n + g._count.students, 0);
+      return {
+        id: t.id,
+        name: t.name,
+        centerName: t.centerName,
+        subscriptions: t.payments.length,
+        ...summarize(readings.filter(r => r.teacherId === t.id), usage.filter(r => r.teacherId === t.id), students)
+      };
+    });
+    const active = rows.filter(r => r.papers > 0 || r.serviceErrors > 0 || r.aiCostEGP > 0);
+
+    // التجديد: من كل المعلمين اللي اشتركوا وجه ميعاد تجديدهم، كام واحد جدد؟ (من بداية المنصة، مش بالفترة)
+    const subscribed = teachers.filter(t => t.payments.length > 0);
+    const renewed = subscribed.filter(t => t.payments.length > 1);
+    const dueForRenewal = subscribed.filter(t => t.payments.length > 1 || isSubscriptionExpired(t));
+    // كل اللي جرّبوا مجاناً، ماعدا اللي لسه في شهرهم المجاني القديم
+    const triedFree = teachers.filter(t => t.payments.length > 0 || isOnFreePlan(t));
+
+    return res.json({
+      days,
+      pilotMode: config.pilotMode,
+      // تكلفة الـ AI للطالب محسوبة على طلاب المعلمين اللي استخدموا المنصة في الفترة
+      totals: summarize(readings, usage, active.reduce((n, r) => n + r.students, 0)),
+      renewal: { due: dueForRenewal.length, renewed: renewed.length },
+      trial: { ended: triedFree.length, subscribed: subscribed.length },
+      teachers: active.sort((a, b) => b.papers - a.papers)
+    });
+  } catch (err) {
+    if (isMissingTable(err)) {
+      return res.status(503).json({ error: 'جداول القياس لسه ماتعملتش في قاعدة البيانات. شغّل: npx prisma db push' });
+    }
+    console.error('Pilot metrics error:', err);
+    return res.status(500).json({ error: 'فشل جلب أرقام التجربة' });
   }
 };
 
@@ -153,59 +313,65 @@ exports.updatePaymentStatus = async (req, res) => {
       return res.status(404).json({ error: 'طلب التحويل غير موجود' });
     }
 
-    if (status === 'APPROVED' && payment.status !== 'APPROVED') {
-      const teacher = await prisma.teacher.findUnique({ where: { id: payment.teacherId } });
-      const currentLimit = teacher?.studentLimit || 30;
-      const additionalStudents = payment.studentCount || 0;
-      const newLimit = currentLimit + additionalStudents;
+    if (!['APPROVED', 'REJECTED'].includes(status)) {
+      return res.status(400).json({ error: 'حالة التحويل غير صالحة' });
+    }
 
-      const currentExpiry = teacher?.subscriptionExpiresAt ? new Date(teacher.subscriptionExpiresAt) : new Date();
-      const baseDate = currentExpiry > new Date() ? currentExpiry : new Date();
-      const newExpiry = new Date(baseDate.setMonth(baseDate.getMonth() + (payment.periodMonths || 1)));
+    if (payment.status === 'APPROVED') {
+      return res.status(409).json({ error: 'التحويل ده تم اعتماده قبل كده ولا يمكن تغيير حالته' });
+    }
 
-      const [updatedPayment] = await prisma.$transaction([
-        prisma.subscriptionPayment.update({
-          where: { id },
-          data: {
-            status: 'APPROVED',
-            approvedAt: new Date(),
-            adminNotes: adminNotes || null
-          }
-        }),
-        prisma.teacher.update({
-          where: { id: payment.teacherId },
-          data: {
-            studentLimit: newLimit,
-            subscriptionStatus: 'ACTIVE',
-            subscriptionExpiresAt: newExpiry
-          }
-        })
-      ]);
-
-      return res.json({ 
-        message: `تم اعتماد التحويل وتفعيل زيادة السعة (${additionalStudents} طالب) للمعلم بنجاح! السعة الإجمالية الآن: ${newLimit} طالب 🚀`, 
-        payment: updatedPayment 
+    if (status === 'REJECTED') {
+      const { count } = await prisma.subscriptionPayment.updateMany({
+        where: { id, status: { not: 'APPROVED' } },
+        data: { status, adminNotes: adminNotes !== undefined ? adminNotes : payment.adminNotes }
       });
-    } else {
-      const updatedPayment = await prisma.subscriptionPayment.update({
-        where: { id },
-        data: {
-          status,
-          adminNotes: adminNotes !== undefined ? adminNotes : payment.adminNotes
-        }
-      });
-      return res.json({ 
-        message: status === 'REJECTED' ? 'تم رفض طلب التحويل' : 'تم تحديث حالة التحويل بنجاح', 
-        payment: updatedPayment 
+      if (count === 0) {
+        return res.status(409).json({ error: 'التحويل ده تم اعتماده قبل كده ولا يمكن تغيير حالته' });
+      }
+      return res.json({
+        message: 'تم رفض طلب التحويل',
+        payment: await prisma.subscriptionPayment.findUnique({ where: { id } })
       });
     }
+
+    const isTopup = paymentKind(payment) === PAYMENT_KIND.TOPUP;
+
+    const teacher = await prisma.$transaction(async (tx) => {
+      // الشرط على الحالة يمنع التفعيل مرتين لو الأدمن ضغط اعتماد مرتين
+      const { count } = await tx.subscriptionPayment.updateMany({
+        where: { id, status: { not: 'APPROVED' } },
+        data: { status: 'APPROVED', approvedAt: new Date(), adminNotes: adminNotes || null }
+      });
+      if (count === 0) return null;
+
+      return applyPayment(tx, payment);
+    });
+
+    if (!teacher) {
+      return res.status(409).json({ error: 'التحويل ده تم اعتماده قبل كده' });
+    }
+
+    const limit = teacher.studentLimit || DEFAULT_STUDENT_LIMIT;
+    const activeStudents = await countActiveStudents(teacher.id);
+    let message = isTopup
+      ? `تم اعتماد زيادة ${payment.studentCount} طالب. السعة الآن: ${limit} طالب.`
+      : `تم اعتماد التجديد. السعة الآن: ${limit} طالب، والاشتراك ساري حتى ${teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG')}.`;
+    if (activeStudents > limit) {
+      message += ` تنبيه: عند المعلم ${activeStudents} طالب، ولازم يرقّي الباقة قبل ما يقدر ينشئ امتحانات.`;
+    }
+
+    return res.json({
+      message,
+      payment: await prisma.subscriptionPayment.findUnique({ where: { id } })
+    });
   } catch (err) {
     console.error('Update payment status error:', err);
     return res.status(500).json({ error: 'فشل تحديث حالة التحويل' });
   }
 };
 
-// جلب إعدادات المنصة الرسمية (حسابات التحصيل والعمولة)
+// جلب إعدادات المنصة الرسمية (حسابات التحصيل والباقات والـ AI)
 exports.getPlatformSettings = async (req, res) => {
   try {
     let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
@@ -219,7 +385,7 @@ exports.getPlatformSettings = async (req, res) => {
         }
       });
     }
-    return res.json({ settings });
+    return res.json({ settings: { ...settings, ...(await getPlatformConfig()) } });
   } catch (err) {
     console.error('Admin settings error:', err);
     return res.status(500).json({ error: 'فشل جلب إعدادات المنصة' });
@@ -229,27 +395,30 @@ exports.getPlatformSettings = async (req, res) => {
 // تحديث إعدادات المنصة الرسمية من لوحة تحكم صاحب المشروع
 exports.updatePlatformSettings = async (req, res) => {
   try {
-    const { instapayAccount, vodafoneCashAccount, commissionRate } = req.body;
-
-    const rate = commissionRate !== undefined ? parseFloat(commissionRate) : undefined;
+    const { instapayAccount, vodafoneCashAccount } = req.body;
+    const config = await savePlatformConfig(parseConfigPatch(req.body));
 
     const settings = await prisma.systemSetting.upsert({
       where: { id: 'default' },
       update: {
         instapayAccount: instapayAccount !== undefined ? instapayAccount.trim() : undefined,
-        vodafoneCashAccount: vodafoneCashAccount !== undefined ? vodafoneCashAccount.trim() : undefined,
-        commissionRate: !isNaN(rate) && rate >= 0 ? rate : undefined
+        vodafoneCashAccount: vodafoneCashAccount !== undefined ? vodafoneCashAccount.trim() : undefined
       },
       create: {
         id: 'default',
         instapayAccount: instapayAccount ? instapayAccount.trim() : '',
-        vodafoneCashAccount: vodafoneCashAccount ? vodafoneCashAccount.trim() : '',
-        commissionRate: !isNaN(rate) && rate >= 0 ? rate : 10.0
+        vodafoneCashAccount: vodafoneCashAccount ? vodafoneCashAccount.trim() : ''
       }
     });
 
-    return res.json({ message: 'تم حفظ حسابات وإعدادات المنصة بنجاح ✅', settings });
+    return res.json({ message: 'تم حفظ الإعدادات ✅', settings: { ...settings, ...config } });
   } catch (err) {
+    if (err.status === 400) {
+      return res.status(400).json({ error: err.message });
+    }
+    if (isMissingTable(err)) {
+      return res.status(503).json({ error: 'جدول الإعدادات لسه ماتعملش في قاعدة البيانات. شغّل: npx prisma db push' });
+    }
     console.error('Admin update settings error:', err);
     return res.status(500).json({ error: 'فشل حفظ إعدادات المنصة' });
   }

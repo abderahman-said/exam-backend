@@ -55,9 +55,6 @@ exports.teacherRegister = async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
-    const oneMonthLater = new Date();
-    oneMonthLater.setMonth(oneMonthLater.getMonth() + 1);
-
     const teacher = await prisma.teacher.create({
       data: {
         name,
@@ -65,8 +62,7 @@ exports.teacherRegister = async (req, res) => {
         passwordHash,
         centerName: String(centerName).trim(),
         role: 'TEACHER',
-        subscriptionStatus: 'ACTIVE',
-        subscriptionExpiresAt: oneMonthLater
+        subscriptionStatus: 'FREE' // الباقة المجانية الدايمة، لحد ما يشترك
       }
     });
 

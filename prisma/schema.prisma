@@ -195,3 +195,40 @@ model StudentAnswer {
   attempt      ExamAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
   question     Question    @relation(fields: [questionId], references: [id], onDelete: Cascade)
 }
+
+// إعدادات البيع والـ AI (الباقات، واتساب، حد الـ AI) كما في src/utils/platformConfig.js
+model PlatformConfig {
+  id        String   @id @default("default")
+  data      Json
+  updatedAt DateTime @updatedAt
+}
+
+// استهلاك الـ AI: سطر لكل عملية (مسح ورقة، رد شات، شرح سؤال...). يفضل بعد حذف المعلم لحساب التكلفة
+model AiUsage {
+  id           String   @id @default(uuid())
+  kind         String   // "OMR", "CHAT", "EXPLAIN", "GRADE", "EXTRACT"
+  teacherId    String?
+  studentId    String?
+  model        String?
+  inputTokens  Int      @default(0)
+  outputTokens Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  @@index([studentId, createdAt])
+  @@index([createdAt])
+}
+
+// نتيجة قراءة كل ورقة بابل شيت، لقياس دقة القراءة
+model ScanReading {
+  id               String   @id @default(uuid())
+  teacherId        String
+  examId           String
+  outcome          String   // "AUTO" اتسجلت مباشرة, "PENDING" منتظرة مراجعة, "REVIEWED" راجعها المعلم, "FAILED" صورة غير مقروءة, "ERROR" الخدمة واقفة
+  doubtful         Boolean  @default(false) // النظام نفسه شك في القراءة
+  questionCount    Int
+  answers          Json?    // القراءة الأصلية، لمقارنتها بمراجعة المعلم
+  correctedAnswers Int      @default(0)
+  createdAt        DateTime @default(now())
+
+  @@index([createdAt])
+}

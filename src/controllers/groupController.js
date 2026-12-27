@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
 const { extractStudentsFromPaperImage } = require('../services/aiTutorService');
+const { AI_KIND, trackAI } = require('../utils/aiUsage');
+const { getStudentLimit } = require('../utils/subscription');
 
 // جلب معلومات المجموعة العامة لصفحة تسجيل الطالب الذاتية (بدون تسجيل دخول)
 exports.publicGetGroupInfo = async (req, res) => {
@@ -211,11 +213,11 @@ exports.addStudent = async (req, res) => {
     });
 
     const activeStudentsCount = teacher.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
-    const studentLimit = teacher.studentLimit || 30;
+    const studentLimit = await getStudentLimit(teacher);
 
     if (activeStudentsCount >= studentLimit) {
       return res.status(403).json({
-        error: `عفواً، لقد استهلكت رصيد الطلاب المشحون لديك بالكامل (${studentLimit} طالب). يرجى شحن رصيد طلاب إضافي لسداد نسبة المنصة والمتابعة.`
+        error: `وصلت لآخر سعة باقتك (${studentLimit} طالب). رقّي الباقة من صفحة «الاشتراك» علشان تضيف طلاب.`
       });
     }
 
@@ -266,12 +268,12 @@ exports.addStudentsBatch = async (req, res) => {
     });
 
     const activeStudentsCount = teacher.groups.reduce((acc, g) => acc + (g._count.students || 0), 0);
-    const studentLimit = teacher.studentLimit || 30;
+    const studentLimit = await getStudentLimit(teacher);
     const availableSlots = Math.max(0, studentLimit - activeStudentsCount);
 
     if (students.length > availableSlots) {
       return res.status(403).json({
-        error: `رصيد الطلاب المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلاب المطلوب إضافتهم (${students.length} طالب). يرجى شحن رصيد إضافي لسداد نسبة المنصة.`
+        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلاب المطلوب إضافتهم (${students.length} طالب). رقّي الباقة من صفحة «الاشتراك».`
       });
     }
 
@@ -364,12 +366,18 @@ exports.approveStudent = async (req, res) => {
     });
 
     const activeApprovedCount = teacher.groups.reduce((acc, g) => acc + (g.students?.length || 0), 0);
-    const studentLimit = teacher.studentLimit || 30;
+    const studentLimit = await getStudentLimit(teacher);
 
     if (activeApprovedCount >= studentLimit) {
       return res.status(403).json({
-        error: `عفواً، لقد استهلكت رصيد الطلاب بالكامل (${studentLimit} طالب). يرجى شحن رصيد إضافي لاعتماد الطالب الجديد.`
+        error: `وصلت لآخر سعة باقتك (${studentLimit} طالب). رقّي الباقة من صفحة «الاشتراك» علشان تعتمد الطالب.`
       });
+    }
+
+    // الطالب لازم يكون في مجموعة المعلم نفسه، وإلا يُحسب على سعة حساب آخر
+    const pending = await prisma.student.findFirst({ where: { id: studentId, groupId } });
+    if (!pending) {
+      return res.status(404).json({ error: 'الطالب غير موجود في هذه المجموعة' });
     }
 
     const student = await prisma.student.update({
@@ -418,12 +426,12 @@ exports.approveAllPendingStudents = async (req, res) => {
     });
 
     const activeApprovedCount = teacher.groups.reduce((acc, g) => acc + (g.students?.length || 0), 0);
-    const studentLimit = teacher.studentLimit || 30;
+    const studentLimit = await getStudentLimit(teacher);
     const availableSlots = Math.max(0, studentLimit - activeApprovedCount);
 
     if (pendingStudents.length > availableSlots) {
       return res.status(403).json({
-        error: `الرصيد المتبقي لديك (${availableSlots} طالب) أقل من عدد الطلبات المعلقة (${pendingStudents.length} طالب). يرجى شحن رصيد إضافي لاعتماد الجميع.`
+        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلبات المعلقة (${pendingStudents.length} طالب). رقّي الباقة من صفحة «الاشتراك» علشان تعتمد الكل.`
       });
     }
 
@@ -552,12 +560,12 @@ exports.importStudentsExcel = async (req, res) => {
     });
 
     const activeStudentsCount = teacher.groups.reduce((acc, g) => acc + (g.students?.length || 0), 0);
-    const studentLimit = teacher.studentLimit || 30;
+    const studentLimit = await getStudentLimit(teacher);
     const availableSlots = Math.max(0, studentLimit - activeStudentsCount);
 
     if (students.length > availableSlots) {
       return res.status(403).json({
-        error: `الرصيد المتبقي لديك (${availableSlots} طالب) أقل من عدد الطلاب في ملف الإكسل (${students.length} طالب). يرجى شحن رصيد إضافي.`
+        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلاب في ملف الإكسل (${students.length} طالب). رقّي الباقة من صفحة «الاشتراك».`
       });
     }
 
@@ -611,7 +619,10 @@ exports.aiExtractStudents = async (req, res) => {
 
     try { fs.unlinkSync(req.file.path); } catch (e) {}
 
-    const result = await extractStudentsFromPaperImage({ imageBase64, imageMimeType });
+    const result = await trackAI(
+      { kind: AI_KIND.EXTRACT, teacherId: req.user.id },
+      () => extractStudentsFromPaperImage({ imageBase64, imageMimeType })
+    );
 
     return res.json({
       success: true,
