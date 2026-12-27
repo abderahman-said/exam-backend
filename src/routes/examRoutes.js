@@ -10,6 +10,7 @@ router.post('/student/join', examController.studentJoinExam);
 router.post('/upload-answer-image', uploadImage.single('image'), examController.uploadAnswerImage);
 router.post('/attempts/:attemptId/cheat-event', examController.logCheatEvent);
 router.post('/attempts/:attemptId/submit', examController.submitExam);
+router.post('/attempts/:attemptId/grade-pending', examController.retryAttemptGrading);
 router.get('/reports/parent/:attemptId', examController.getParentReport);
 
 // مسارات المعلم المحمية بـ Auth وسعة الباقة
@@ -24,6 +25,7 @@ router.patch('/:id/schedule', requireAuth, examController.updateExamSchedule);
 router.get('/:id/export-excel', requireAuth, examController.exportToExcel);
 router.post('/:id/omr-scan', requireActiveTeacher, requireScanCapacity, uploadImage.single('sheetImage'), examController.omrScanSubmit);
 router.post('/:id/grade-pending', requireActiveTeacher, examController.gradePendingAnswers);
+router.post('/:id/approve-suggested', requireAuth, examController.approveSuggestedGrades);
 router.post('/:id/duplicate', requireActiveTeacher, examController.duplicateExam);
 router.post('/:id/questions/:questionId/bonus-full-degree', requireActiveTeacher, examController.distributeQuestionFullDegree);
 

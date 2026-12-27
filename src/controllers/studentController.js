@@ -1,6 +1,7 @@
 const prisma = require('../prisma');
 const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
 const { isEntryClosed, answersVisibility } = require('../utils/examSchedule');
+const { hasNoGrade, gradingState } = require('../utils/gradingState');
 const { 
   generateAIExplanation, 
   chatWithAITutor, 
@@ -381,6 +382,7 @@ exports.getStudentDashboard = async (req, res) => {
       .map(a => {
         const percentage = a.totalDegree > 0 ? Math.round((a.score / a.totalDegree) * 100) : 0;
         const answers = answersVisibility(a.exam || {});
+        const grading = gradingState(a, a.answers || []);
         return {
           attemptId: a.id,
           examId: a.examId,
@@ -394,7 +396,8 @@ exports.getStudentDashboard = async (req, res) => {
           submittedAt: a.submittedAt,
           answersHidden: !answers.visible,
           answersAt: answers.at,
-          isHonorRoll: percentage >= 85 // مؤهل لشهادة تقدير
+          ...grading,
+          isHonorRoll: percentage >= 85 && grading.ungraded === 0 // مؤهل لشهادة تقدير
         };
       });
 
@@ -405,7 +408,8 @@ exports.getStudentDashboard = async (req, res) => {
       if (Array.isArray(attempt.answers) && answersVisibility(attempt.exam || {}).visible) {
         const attemptSubject = detectSubject(attempt.exam, attempt.exam?.teacherId);
         attempt.answers.forEach(ans => {
-          if (!ans.isCorrect && ans.question) {
+          // اللي لسه ماتصحّحتش مش غلط
+          if (!ans.isCorrect && !hasNoGrade(ans) && ans.question) {
             let cleanQuestionText = ans.question.text;
             let qType = 'MCQ';
             let imageUrl = null;
@@ -467,6 +471,8 @@ exports.getStudentDashboard = async (req, res) => {
         });
       }
     });
+    // امتحان لسه بيتصحّح درجته ناقصة، فمابيدخلش المتوسط
+    const gradedExams = completedExams.filter(e => e.ungraded === 0);
     const teachersPaymentInfo = Array.from(teachersPaymentMap.values());
 
     return res.json({
@@ -491,8 +497,8 @@ exports.getStudentDashboard = async (req, res) => {
       errorBank,
       stats: {
         totalExamsTaken: completedExams.length,
-        averagePercentage: completedExams.length > 0
-          ? Math.round(completedExams.reduce((s, e) => s + e.percentage, 0) / completedExams.length)
+        averagePercentage: gradedExams.length > 0
+          ? Math.round(gradedExams.reduce((s, e) => s + e.percentage, 0) / gradedExams.length)
           : 0,
         totalErrorsToRevise: errorBank.length
       }
@@ -675,6 +681,11 @@ exports.submitAnswerAppeal = async (req, res) => {
 
     if (answer.attempt.studentId && answer.attempt.studentId !== studentId) {
       return res.status(403).json({ error: 'غير مصرح بطلب تظلم لهذه الإجابة' });
+    }
+
+    // الطلب كان هيمسح علامة «لسه ماتصحّحتش»، فالإجابة ماتتصحّحش بعدها
+    if (hasNoGrade(answer)) {
+      return res.status(400).json({ error: 'الإجابة دي لسه بتتصحّح. استنى درجتها الأول.' });
     }
 
     const updated = await prisma.studentAnswer.update({

@@ -23,6 +23,8 @@ const {
 const { isConfigured: isAIConfigured } = require('../services/gemini');
 const { AI_KIND, trackAI, trackEssays } = require('../utils/aiUsage');
 const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
+const { claimGrading, releaseGrading } = require('../utils/gradingLock');
+const { NO_GRADE, hasNoGrade, canRetry, gradingState } = require('../utils/gradingState');
 const { toStudentQuestion } = require('../utils/studentQuestion');
 const {
   SHOW_ANSWERS,
@@ -217,6 +219,9 @@ exports.createExam = async (req, res) => {
       // مفتاح ناقص كان بيتحط «أ» من نفسه، والطلبة بتتصحّح عليه غلط
       const noAnswer = questionsToCreate.find(q => !q.correctAnswer && readQuestion(q).type === 'MCQ');
       if (noAnswer) return res.status(400).json({ error: `اختار الإجابة الصح لسؤال ${noAnswer.questionIndex}` });
+      // من غير إجابة نموذجية، كل إجابات الطلبة على السؤال هتقف عند المدرس
+      const noModel = questionsToCreate.find(q => readQuestion(q).type !== 'MCQ' && !readQuestion(q).modelAnswer);
+      if (noModel) return res.status(400).json({ error: `اكتب الإجابة الصح لسؤال ${noModel.questionIndex}، علشان الطلبة يتصحّحوا عليها` });
     } else if (quickKey) {
       const keys = parseQuickKey(quickKey);
       const degrees = String(quickDegrees).split(' ').map(Number);
@@ -429,6 +434,7 @@ exports.getExamDetails = async (req, res) => {
             studentAnswer: ans.answerGiven,
             answerImageUrl: ans.answerImageUrl,
             degreeEarned: ans.degreeEarned,
+            hasSuggestion: canApprove(ans),
             maxDegree: ans.question?.degree || 1,
             aiFeedback: ans.aiFeedback,
             teacherFeedback: ans.teacherFeedback,
@@ -770,8 +776,10 @@ exports.submitExam = async (req, res) => {
     await deleteUnusedAnswerImages(attempt.id, saved.map(a => a.answerImageUrl));
 
     if (open.length > 0) {
-      await gradeAndSave(open, { exam: attempt.exam, studentId: attempt.studentId });
-      await refreshScore(attempt.id);
+      await withGradingLock([attempt.id], { force: true }, async () => {
+        await gradeAndSave(open, { exam: attempt.exam, studentId: attempt.studentId });
+        await refreshScore(attempt.id);
+      });
     }
 
     return res.json(await submissionResult(attempt));
@@ -818,6 +826,28 @@ async function gradeAndSave(entries, { exam, studentId = null }) {
   }).catch(err => console.error('Grading stopped:', err));
 }
 
+/** بينادي fn بالمحاولات اللي محدش بيصحّحها دلوقتي بس */
+async function withGradingLock(attemptIds, { force }, fn) {
+  const claimed = [];
+  for (const id of attemptIds) if (await claimGrading(id, { force })) claimed.push(id);
+  if (claimed.length === 0) return;
+  try {
+    await fn(claimed);
+  } finally {
+    await Promise.all(claimed.map(async (id) => {
+      const left = await prisma.studentAnswer.count({ where: { attemptId: id, needsReview: true, reviewReason: REVIEW.UNAVAILABLE } }).catch(() => 1);
+      await releaseGrading(id, { finished: left === 0 });
+    }));
+  }
+}
+
+const toEntries = (answers) => Promise.all(answers.map(async (ans) => ({
+  id: ans.id, attemptId: ans.attemptId, question: readQuestion(ans.question), answerGiven: ans.answerGiven, image: await readImage(ans.answerImageUrl)
+})));
+
+// من غير رصيد، اللي زيادة عن الحد بيستنى المدرس ومابيعطّلش الباقي
+const retryReasons = async (teacherId) => ((await getEssayQuota(teacherId)).left > 0 ? UNGRADED : [REVIEW.UNAVAILABLE]);
+
 async function refreshScore(attemptId, db = prisma) {
   const answers = await db.studentAnswer.findMany({ where: { attemptId }, select: { degreeEarned: true } });
   const score = sumDegrees(answers);
@@ -828,13 +858,13 @@ async function refreshScore(attemptId, db = prisma) {
 async function submissionResult({ id, exam }) {
   const attempt = await prisma.examAttempt.findUnique({
     where: { id },
-    select: { score: true, tabSwitchCount: true, _count: { select: { answers: { where: { needsReview: true } } } } }
+    select: { score: true, tabSwitchCount: true, submittedAt: true, answers: { select: { needsReview: true, reviewReason: true } } }
   });
   return {
     message: 'امتحانك اتسلّم',
     score: attempt.score,
     totalDegree: exam.totalDegree,
-    pendingReview: attempt._count.answers,
+    ...gradingState(attempt, attempt.answers),
     showAnswers: exam.showAnswers,
     answersVisibility: answersVisibility(exam),
     tabSwitchCount: attempt.tabSwitchCount,
@@ -849,6 +879,55 @@ async function sendAlreadySubmitted(res, attempt) {
   return res.status(400).json({ error: 'تم تسليم هذا الامتحان مسبقاً', alreadySubmitted: true, result: await submissionResult(attempt) });
 }
 
+// محاولة تصحيح تلقائية لامتحان طالب واحد. صفحة النتيجة وحساب الطالب بينادوها لوحدهم لو فيه إجابات لسه ماتصحّحتش
+exports.retryAttemptGrading = async (req, res) => {
+  try {
+    const attempt = await prisma.examAttempt.findUnique({ where: { id: req.params.attemptId }, include: { exam: true } });
+    if (!attempt || !attempt.isCompleted) return res.status(404).json({ error: 'المحاولة غير موجودة' });
+
+    const where = { attemptId: attempt.id, needsReview: true, reviewReason: { in: await retryReasons(attempt.exam.teacherId) } };
+    if (canRetry(attempt) && await prisma.studentAnswer.count({ where }) > 0) {
+      await withGradingLock([attempt.id], { force: false }, async () => {
+        // بنقراهم بعد القفل: ممكن يكونوا اتصحّحوا في اللحظة دي
+        const answers = await prisma.studentAnswer.findMany({ where, include: { question: true }, orderBy: { id: 'asc' } });
+        await gradeAndSave(await toEntries(answers), { exam: attempt.exam, studentId: attempt.studentId });
+        await refreshScore(attempt.id);
+      });
+    }
+    return res.json(await submissionResult(attempt));
+  } catch (err) {
+    console.error('Retry attempt grading error:', err);
+    return res.status(500).json({ error: 'التصحيح ماكملش. هنحاول تاني.' });
+  }
+};
+
+// إجابة ليها درجة مقترحة مستنية تأكيد المدرس. طلب مراجعة الطالب لازم المدرس يقراه بنفسه
+const canApprove = (ans) => ans.needsReview && !hasNoGrade(ans) && ans.appealStatus !== 'PENDING';
+
+// اعتماد الدرجات المقترحة مرة واحدة: للإجابات اللي ظهرت قدام المدرس بس
+exports.approveSuggestedGrades = async (req, res) => {
+  try {
+    const answerIds = Array.isArray(req.body.answerIds) ? req.body.answerIds.filter(id => typeof id === 'string') : [];
+    if (answerIds.length === 0) return res.status(400).json({ error: 'مفيش إجابات للاعتماد' });
+
+    const exam = await prisma.exam.findFirst({ where: { id: req.params.id, teacherId: req.user.id }, select: { id: true } });
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+
+    // الدرجات المقترحة محسوبة في المجموع من الأول، فالاعتماد مابيغيّرش مجموع حد
+    const { count } = await prisma.studentAnswer.updateMany({
+      where: {
+        id: { in: answerIds }, attempt: { examId: exam.id }, needsReview: true, appealStatus: { not: 'PENDING' },
+        OR: [{ reviewReason: null }, { reviewReason: { notIn: NO_GRADE } }]
+      },
+      data: { needsReview: false }
+    });
+    return res.json({ approved: count });
+  } catch (err) {
+    console.error('Approve suggested grades error:', err);
+    return res.status(500).json({ error: 'الدرجات مااتعتمدتش. جرّب تاني.' });
+  }
+};
+
 // إعادة تصحيح الإجابات اللي التصحيح التلقائي كان واقف وقتها
 exports.gradePendingAnswers = async (req, res) => {
   try {
@@ -858,17 +937,20 @@ exports.gradePendingAnswers = async (req, res) => {
     const exam = await prisma.exam.findFirst({ where: { id: req.params.id, teacherId: req.user.id } });
     if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
 
-    // من غير رصيد، اللي زيادة عن الحد بيستنى المدرس ومابيعطّلش الباقي
     const waiting = async () => ({
-      attempt: { examId: exam.id }, needsReview: true,
-      reviewReason: { in: (await getEssayQuota(exam.teacherId)).left > 0 ? UNGRADED : [REVIEW.UNAVAILABLE] }
+      attempt: { examId: exam.id }, needsReview: true, reviewReason: { in: await retryReasons(exam.teacherId) }
     });
     const batch = await prisma.studentAnswer.findMany({ where: await waiting(), include: { question: true }, orderBy: [{ attemptId: 'asc' }, { id: 'asc' }], take: 12 });
-    const entries = await Promise.all(batch.map(async (ans) => ({
-      id: ans.id, attemptId: ans.attemptId, question: readQuestion(ans.question), answerGiven: ans.answerGiven, image: await readImage(ans.answerImageUrl)
-    })));
-    await gradeAndSave(entries, { exam });
-    for (const attemptId of new Set(batch.map(ans => ans.attemptId))) await refreshScore(attemptId);
+    // auto: الصفحة بتحاول لوحدها أول ما تفتح، من غير ما المدرس يضغط
+    await withGradingLock([...new Set(batch.map(ans => ans.attemptId))], { force: !req.body?.auto }, async (attemptIds) => {
+      // بنقراهم تاني بعد القفل: ممكن يكونوا اتصحّحوا في اللحظة دي
+      const answers = await prisma.studentAnswer.findMany({
+        where: { id: { in: batch.map(ans => ans.id) }, attemptId: { in: attemptIds }, needsReview: true, reviewReason: { in: UNGRADED } },
+        include: { question: true }
+      });
+      await gradeAndSave(await toEntries(answers), { exam });
+      for (const attemptId of attemptIds) await refreshScore(attemptId);
+    });
 
     const inBatch = { id: { in: batch.map(ans => ans.id) } };
     const left = await waiting();
@@ -1019,7 +1101,8 @@ exports.getParentReport = async (req, res) => {
     }
 
     const percentage = attempt.totalDegree > 0 ? Math.round((attempt.score / attempt.totalDegree) * 100) : 0;
-    const isHonored = percentage >= 85;
+    const grading = gradingState(attempt, attempt.answers);
+    const isHonored = percentage >= 85 && grading.ungraded === 0;
 
     // قبل ميعاد الظهور بنخفي تفاصيل الأسئلة كلها، حتى الصح والغلط: إجابة الطالب الصح هي نفسها الحل
     const answers = answersVisibility(attempt.exam);
@@ -1038,7 +1121,7 @@ exports.getParentReport = async (req, res) => {
         submittedAt: attempt.submittedAt,
         isHonored,
         wrongCount: attempt.answers.filter(ans => !ans.isCorrect && !ans.needsReview).length,
-        pendingReview: attempt.answers.filter(ans => ans.needsReview).length,
+        ...grading,
         answersHidden: !answers.visible,
         answersAt: answers.at,
         answers: !answers.visible ? [] : attempt.answers.map(ans => {
@@ -1060,6 +1143,7 @@ exports.getParentReport = async (req, res) => {
             correctAnswer: ans.question?.correctAnswer,
             isCorrect: ans.isCorrect,
             needsReview: ans.needsReview,
+            ungraded: hasNoGrade(ans),
             degreeEarned: ans.degreeEarned,
             maxDegree: ans.question?.degree,
             explanation: ans.question?.explanation || ''
