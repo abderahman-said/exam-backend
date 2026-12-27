@@ -9,7 +9,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const sharp = require('sharp');
 
 const { recordTokens, recordGemini } = require('../utils/aiUsage');
 
@@ -391,115 +390,6 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
 }
 
 /**
- * استخراج الأسئلة ونموذج الإجابة ومفتاح الحل أوتوماتيكياً من صورة ورقة الامتحان (AI Exam Digitizer)
- * مع اقتطاع الرسومات البيانية والأشكال الهندسية تلقائياً لكل سؤال (Diagram Screenshot Extraction)
- */
-async function extractQuestionsFromPaper({ imageBase64, imageMimeType = 'image/jpeg' }) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || !imageBase64) {
-    throw new Error('مفتاح الذكاء الاصطناعي أو صورة ورقة الامتحان غير متوفرة');
-  }
-
-  const prompt = `أنت خبير فحص ورق امتحانات مصري معتمد لمنصة "كَنترول (Kontrol)".
-مهمتك:
-افحص صورة ورقة الامتحان المرفقة بدقة شديدة (OCR وتحليل تربوي)، واستخرج كل الأسئلة الواردة في الورقة بدون أي نقص، وصنف كل سؤال بنوعه الصحيح واستنتج الإجابة النموذجية المعتمدة وخطوات الحل والدرجة المقدرة.
-
-قاعدة ذهبية هامة جداً بخصوص الرسومات التوضيحية والأشكال الهندسية والبيانية (Diagrams & Geometry):
-إذا كان السؤال يعتمد على رسمة، شكل هندسي، مثلث، دائرة، رسم بياني، منحنى، أو رسم كروكي (مثل: "في الشكل المقابل"، أو رسمة توضيحية خاصة بالسؤال):
-1. ضع "hasDiagram": true
-2. حدد إحداثيات الصندوق المحيط بالرسمة فقط (Bounding Box) بدقة في مصفوفة من 4 أرقام صحيحة [ymin, xmin, ymax, xmax] حيث الإحداثيات نسبية من 0 إلى 1000 لكامل صورة ورقة الامتحان:
-   - ymin: بداية الصندوق من أعلى (0-1000)
-   - xmin: بداية الصندوق من اليسار (0-1000)
-   - ymax: نهاية الصندوق من أسفل (0-1000)
-   - xmax: نهاية الصندوق من اليمين (0-1000)
-   تأكد أن الصندوق يحيط بالرسمة الهندسية وبياناتها وأطوال أضلاعها وحروفها بدقة كافية لاقتطاعها بدون تضمين نص السؤال المكتوب.
-إذا لم يكن هناك رسمة أو شكل هندسي خاص بالسؤال، ضع "hasDiagram": false و "diagramBox": null.
-
-أنواع الأسئلة المدعومة:
-- "MCQ": اختيار من متعدد مع الخيارات (أ، ب، ج، د) والإجابة الصحيحة.
-- "FILL_BLANK": سؤال أكمل الفراغ أو ناتج حسابي مباشر أو تحليل مقادير.
-- "ESSAY": مسألة خطوات، برهان هندسي، أو سؤال مقالي يتطلب خطوات رياضية وتفسير.
-
-أجب بصيغة JSON حصرية دقيقة مطابقة للهيكل التالي فقط بدون أي markdown tags:
-{
-  "examTitle": "عنوان الامتحان المستخرج من رأس الورقة",
-  "subject": "المادة الدراسية",
-  "totalDegree": 15,
-  "questions": [
-    {
-      "type": "MCQ",
-      "text": "نص السؤال كاملاً مع المعادلات والرموز",
-      "hasDiagram": false,
-      "diagramBox": null,
-      "options": {
-        "أ": "الخيار أ",
-        "ب": "الخيار ب",
-        "ج": "الخيار ج",
-        "د": "الخيار د"
-      },
-      "correctAnswer": "أ أو ب أو ج أو د",
-      "steps": "خطوات الحل السريعة",
-      "degree": 1,
-      "explanation": "الشرح العلمي"
-    },
-    {
-      "type": "ESSAY",
-      "text": "في الشكل المقابل: أثبت أن المثلث DCH يطابق المثلث ABH",
-      "hasDiagram": true,
-      "diagramBox": [545, 95, 635, 310],
-      "options": null,
-      "correctAnswer": "الناتج النهائي أو حالة التطابق",
-      "steps": "خطوات البرهان والحل النموذجية بالتفصيل",
-      "degree": 2,
-      "explanation": "القانون أو النظرية المستخدمة"
-    }
-  ]
-}`;
-
-  const rawBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
-  const result = await callGeminiVisionAPI(apiKey, prompt, rawBase64, imageMimeType);
-
-  // قص الرسومات كبيانات مضمّنة لتفادي الاعتماد على قرص Vercel المؤقت.
-  if (result && Array.isArray(result.questions)) {
-    try {
-      const imageBuffer = Buffer.from(rawBase64, 'base64');
-      const metadata = await sharp(imageBuffer).metadata();
-
-      for (let i = 0; i < result.questions.length; i++) {
-        const q = result.questions[i];
-        if (q.hasDiagram && Array.isArray(q.diagramBox) && q.diagramBox.length === 4) {
-          const [ymin, xmin, ymax, xmax] = q.diagramBox;
-          const padY = Math.round(metadata.height * 0.015);
-          const padX = Math.round(metadata.width * 0.015);
-
-          let top = Math.max(0, Math.round((ymin / 1000) * metadata.height) - padY);
-          let left = Math.max(0, Math.round((xmin / 1000) * metadata.width) - padX);
-          let bottom = Math.min(metadata.height, Math.round((ymax / 1000) * metadata.height) + padY);
-          let right = Math.min(metadata.width, Math.round((xmax / 1000) * metadata.width) + padX);
-
-          let width = Math.max(10, right - left);
-          let height = Math.max(10, bottom - top);
-
-          if (left + width > metadata.width) width = metadata.width - left;
-          if (top + height > metadata.height) height = metadata.height - top;
-
-          const croppedBuffer = await sharp(imageBuffer)
-            .extract({ left, top, width, height })
-            .jpeg({ quality: 90 })
-            .toBuffer();
-
-          q.diagramBase64 = `data:image/jpeg;base64,${croppedBuffer.toString('base64')}`;
-        }
-      }
-    } catch (cropErr) {
-      console.error('Error cropping question diagrams:', cropErr);
-    }
-  }
-
-  return result;
-}
-
-/**
  * شات المعلم الخصوصي ومساعد المذاكرة الذكي (AI Study Buddy Chat)
  */
 async function chatWithAITutor({
@@ -737,7 +627,6 @@ async function extractStudentsFromPaperImage({ imageBase64, imageMimeType = 'ima
 
 module.exports = {
   generateAIExplanation,
-  extractQuestionsFromPaper,
   extractStudentsFromPaperImage,
   recognizeBubbleSheetWithVision,
   callGeminiVisionAPI,

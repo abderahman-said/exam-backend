@@ -5,17 +5,19 @@ const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 // والأقوى حصته قليلة فبنسيبه للمراجعة التانية: موديل مختلف علشان مايكررش نفس الغلطة
 const FIRST_LOOK = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'];
 const SECOND_LOOK = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
-const CALL_TIMEOUT_MS = 60 * 1000;
+const CALL_TIMEOUT_MS = 60 * 1000; // ممكن يتغيّر للطلب الواحد
 // لو الموديل ماردّش في الوقت ده، بنسأل اللي بعده جنبه وناخد أول رد كامل
-const SLOW_AFTER_MS = 20 * 1000;
-// الموديل اللي اتأخر أو وقع بيرجع لآخر الصف شوية، علشان كل إجابة ماتستناهوش من الأول
+const SLOW_AFTER_MS = 8 * 1000;
+// الموديل اللي وقع أو اتأخر بيرجع لآخر الصف شوية، علشان كل إجابة ماتستناهوش من الأول
 const REST_MS = 10 * 60 * 1000;
+const SLOW_REST_MS = 3 * 60 * 1000;
 // مانستناش حصة هترجع وفاضل أقل من كده على آخر الوقت
 const MIN_CALL_MS = 15 * 1000;
 const restingUntil = new Map();
 
 const rest = (model, ms = REST_MS) => restingUntil.set(model, Date.now() + ms);
 const isResting = (model) => (restingUntil.get(model) || 0) > Date.now();
+const isQuick = (model) => model.includes('lite');
 
 const isConfigured = () => Boolean(process.env.GEMINI_API_KEY?.trim());
 
@@ -67,7 +69,10 @@ async function callModel(model, { system, parts, schema, thinkingLevel, check },
 
 // رد JSON على شكل schema بالظبط، أو خطأ. مفيش رد بديل متألّف
 // بيرجع { answer, model }. check: يتأكد إن الرد كامل، ولو مش كامل بنجرب الموديل اللي بعده
-async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadline = Date.now() + CALL_TIMEOUT_MS, check = () => true, ...request }) {
+async function askGemini({
+  models = FIRST_LOOK, thinkingLevel = 'MEDIUM', callTimeoutMs = CALL_TIMEOUT_MS, slowAfterMs = SLOW_AFTER_MS,
+  deadline = Date.now() + callTimeoutMs, check = () => true, ...request
+}) {
   if (!isConfigured()) throw new Error('GEMINI_API_KEY is missing');
   const queue = [...models.filter(m => !isResting(m)), ...models.filter(isResting)];
   const finished = new AbortController();
@@ -90,7 +95,7 @@ async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadli
 
     const askNext = () => {
       clearTimeout(slowTimer);
-      const timeLeft = Math.min(CALL_TIMEOUT_MS, deadline - Date.now());
+      const timeLeft = Math.min(callTimeoutMs, deadline - Date.now());
       if (queue.length === 0 || timeLeft < 1000) {
         if (running > 0) return;
         // كلهم رفضوا: لو فيه وقت، نستنى أقرب موديل حصته هترجع بدل ما الإجابة تروح للمدرس
@@ -106,10 +111,13 @@ async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadli
       const model = queue.shift();
       running += 1;
       slowTimer = setTimeout(() => {
-        rest(model);
+        rest(model, SLOW_REST_MS);
         console.warn(`Gemini (${model}) slow, asking the next model`);
+        // ضاع وقت خلاص: اللي بعده يبقى موديل سريع، مش واحد تقيل تاني نستناه برضه
+        const quick = queue.find(m => isQuick(m) && !isResting(m)) || queue.find(isQuick);
+        if (quick) queue.unshift(...queue.splice(queue.indexOf(quick), 1));
         askNext();
-      }, SLOW_AFTER_MS);
+      }, slowAfterMs);
 
       callModel(model, { ...request, thinkingLevel, check }, AbortSignal.any([finished.signal, AbortSignal.timeout(timeLeft)]))
         .then(answer => settle(resolve, answer))
