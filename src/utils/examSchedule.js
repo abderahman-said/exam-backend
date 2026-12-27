@@ -52,6 +52,15 @@ function parseDeadline(value, now = new Date()) {
   return date;
 }
 
+// ميعاد فتح الامتحان. null = مفتوح من دلوقتي
+function parseStart(value, endsAt) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new ScheduleError('ميعاد الفتح مش مكتوب صح');
+  if (endsAt && date >= new Date(endsAt)) throw new ScheduleError('ميعاد الفتح لازم يكون قبل آخر موعد للتسليم');
+  return date;
+}
+
 class ScheduleError extends Error {}
 
 const formatDateTime = (date) => new Date(date).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo', dateStyle: 'medium', timeStyle: 'short' });
@@ -65,5 +74,6 @@ module.exports = {
   minutesAllowed,
   secondsLeft,
   parseDeadline,
+  parseStart,
   formatDateTime
 };

@@ -27,6 +27,7 @@ const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
 const { claimGrading, releaseGrading } = require('../utils/gradingLock');
 const { NO_GRADE, hasNoGrade, canRetry, gradingState } = require('../utils/gradingState');
 const { toStudentQuestion } = require('../utils/studentQuestion');
+const { questionsForAttempt } = require('../utils/questionOrder');
 const {
   SHOW_ANSWERS,
   ScheduleError,
@@ -36,6 +37,7 @@ const {
   minutesAllowed,
   secondsLeft,
   parseDeadline,
+  parseStart,
   formatDateTime
 } = require('../utils/examSchedule');
 const { getPlatformConfig } = require('../utils/platformConfig');
@@ -205,7 +207,8 @@ exports.createExam = async (req, res) => {
           steps: q.steps || q.modelAnswer || '',
           modelAnswer: q.modelAnswer || q.correctAnswer || '',
           explanation: q.explanation || '',
-          imageUrl: diagram.url
+          imageUrl: diagram.url,
+          ...(q.shuffle === true ? { shuffle: true } : {})
         };
 
         const textPayload = JSON.stringify(payloadObj);
@@ -250,7 +253,7 @@ exports.createExam = async (req, res) => {
         durationMins: parseInt(durationMins) || 30,
         showAnswers,
         totalDegree,
-        startsAt: startsAt ? new Date(startsAt) : null,
+        startsAt: parseStart(startsAt, endsAt),
         endsAt: parseDeadline(endsAt),
         teacherId: req.user.id,
         questions: {
@@ -579,7 +582,7 @@ exports.studentJoinExam = async (req, res) => {
     // فحص موعد الامتحان
     const now = new Date();
     if (exam.startsAt && now < new Date(exam.startsAt)) {
-      return res.status(400).json({ error: `الامتحان لم يبدأ بعد، موعد البدء: ${formatDateTime(exam.startsAt)}` });
+      return res.status(400).json({ error: `الامتحان لسه مافتحش. هيفتح ${formatDateTime(exam.startsAt)}.` });
     }
     if (isSubmissionClosed(exam, now)) {
       return res.status(400).json({ error: ENTRY_CLOSED });
@@ -713,7 +716,7 @@ exports.studentJoinExam = async (req, res) => {
         paperPages: await getPaperPages(exam.pdfUrl),
         durationMins: minutesAllowed(exam),
         totalDegree: exam.totalDegree,
-        questions: exam.questions.map(toStudentQuestion)
+        questions: questionsForAttempt(exam, attempt.id).map(toStudentQuestion)
       },
       studentName: finalStudentName
     });
@@ -1046,13 +1049,23 @@ exports.gradePendingAnswers = async (req, res) => {
 exports.updateExamSchedule = async (req, res) => {
   try {
     const { id } = req.params;
-    const exam = await prisma.exam.findFirst({ where: { id, teacherId: req.user.id }, select: { id: true } });
+    const exam = await prisma.exam.findFirst({ where: { id, teacherId: req.user.id }, select: { id: true, startsAt: true, endsAt: true } });
     if (!exam) {
       return res.status(404).json({ error: 'الامتحان غير موجود' });
     }
 
     const data = {};
     if (req.body.endsAt !== undefined) data.endsAt = parseDeadline(req.body.endsAt);
+    const endsAt = data.endsAt === undefined ? exam.endsAt : data.endsAt;
+    if (req.body.startsAt !== undefined) {
+      data.startsAt = parseStart(req.body.startsAt, endsAt);
+      // طالب جوه الامتحان مايتقفلش عليه: لو عمل refresh مش هيعرف يرجع
+      if (data.startsAt > new Date() && await prisma.examAttempt.count({ where: { examId: id } }) > 0) {
+        return res.status(400).json({ error: 'فيه طلبة دخلوا الامتحان خلاص، فمش هينفع يتأجل.' });
+      }
+    } else if (data.endsAt) {
+      parseStart(exam.startsAt, data.endsAt);
+    }
     if (req.body.showAnswers !== undefined) {
       if (!Object.values(SHOW_ANSWERS).includes(req.body.showAnswers)) {
         return res.status(400).json({ error: 'اختيار ظهور الإجابات غير صالح' });
@@ -1063,7 +1076,7 @@ exports.updateExamSchedule = async (req, res) => {
     const updated = await prisma.exam.update({
       where: { id },
       data,
-      select: { id: true, endsAt: true, showAnswers: true, durationMins: true }
+      select: { id: true, startsAt: true, endsAt: true, showAnswers: true, durationMins: true }
     });
     return res.json({ exam: updated, answersVisibility: answersVisibility(updated) });
   } catch (err) {
@@ -1966,7 +1979,7 @@ exports.duplicateExam = async (req, res) => {
         pdfUrl: sourceExam.pdfUrl,
         durationMins: newDuration,
         // المواعيد بتتبعت من شاشة التكرار. الفاضي يعني من غير موعد، مش موعد الامتحان القديم
-        startsAt: startsAt ? new Date(startsAt) : null,
+        startsAt: parseStart(startsAt, endsAt),
         endsAt: parseDeadline(endsAt),
         showAnswers: sourceExam.showAnswers === SHOW_ANSWERS.MANUAL_SHOWN ? SHOW_ANSWERS.MANUAL : sourceExam.showAnswers,
         totalDegree: sourceExam.totalDegree,
