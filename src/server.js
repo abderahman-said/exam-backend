@@ -2,6 +2,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const prisma = require('./prisma');
 
@@ -94,7 +95,8 @@ async function seedDemoData() {
     // 1. حساب مسؤول المنصة الرئيسي (Super Admin)
     const adminCount = await prisma.admin.count();
     if (adminCount === 0) {
-      const adminPassHash = await bcrypt.hash('admin123', 10);
+      const password = crypto.randomBytes(9).toString('base64url');
+      const adminPassHash = await bcrypt.hash(password, 10);
       await prisma.admin.create({
         data: {
           name: 'إدارة منصة كَنترول (Super Admin)',
@@ -104,12 +106,12 @@ async function seedDemoData() {
         }
       });
       console.log('👑 تم إنشاء حساب مسؤول المنصة (Super Admin):');
-      console.log('   الإيميل: admin@kontrol.eg | كلمة السر: admin123');
+      console.log(`   الإيميل: admin@kontrol.eg | كلمة السر: ${password} (مش هتظهر تاني)`);
     }
 
     // 2. حساب المعلم ونموذج الاشتراك (45 ج/طالب)
     const teacherCount = await prisma.teacher.count();
-    if (teacherCount === 0) {
+    if (teacherCount === 0 && process.env.SEED_DEMO === '1') {
       console.log('🌱 جاري إضافة بيانات أولية لمنصة الـ SaaS...');
       const passwordHash = await bcrypt.hash('123456', 10);
       const studentPassHash = await bcrypt.hash('123456', 10);

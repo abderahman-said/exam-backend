@@ -1,4 +1,5 @@
 const prisma = require('../prisma');
+const { isTrusted } = require('../utils/studentIdentity');
 const { DAY_MS } = require('../utils/subscription');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
 
@@ -48,19 +49,21 @@ const feeOf = (teacher) => teacher.pricePerStudent || 50;
 
 // كل تسجيلات الطالب عند معلميه (نفس المطابقة بالأرقام المستخدمة في لوحة الطالب)
 async function findMemberships(studentId) {
-  const student = await prisma.student.findUnique({ where: { id: studentId } });
+  const student = await prisma.student.findUnique({ where: { id: studentId }, include: { group: true } });
   if (!student) throw badRequest('الطالب غير موجود', 404);
   const same = [{ id: studentId }, { parentPhone: student.parentPhone }];
   if (student.studentPhone) same.push({ studentPhone: student.studentPhone });
   if (student.phone) same.push({ phone: student.phone });
-  return prisma.student.findMany({
+  const matches = await prisma.student.findMany({
     where: { OR: same, status: { not: 'PENDING' } },
     select: {
       id: true,
       name: true,
       createdAt: true,
+      passwordHash: true,
       group: {
         select: {
+          teacherId: true,
           name: true,
           subject: true,
           teacher: {
@@ -74,6 +77,8 @@ async function findMemberships(studentId) {
     },
     orderBy: { createdAt: 'asc' }
   });
+  // الإخوة على نفس الرقم بيظهروا عند نفس المدرس
+  return matches.filter(m => m.id === studentId || isTrusted(m, student)).map(({ passwordHash, ...m }) => m);
 }
 
 const forStudent = (p) => p && {

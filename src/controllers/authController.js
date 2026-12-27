@@ -1,10 +1,18 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
-const { JWT_SECRET } = require('../middlewares/auth');
+const { JWT_SECRET, passwordStamp } = require('../middlewares/auth');
+const { isWeak, passwordProblem, hashPassword } = require('../utils/passwords');
+const { guardLogin, sendTooMany } = require('../utils/loginGuard');
+const { getPhoneVariants, findMemberships } = require('../utils/studentIdentity');
 const { normalizePhone } = require('../utils/phone');
 const { getPlatformConfig } = require('../utils/platformConfig');
-const { newTrial } = require('../utils/subscription');
+const { newTrial, firstNamesDiffer } = require('../utils/subscription');
+
+const signToken = (claims, mustChange) => jwt.sign(mustChange ? { ...claims, mustChange: true } : claims, JWT_SECRET, { expiresIn: '30d' });
+const teacherClaims = (t) => ({ id: t.id, name: t.name, phone: t.phone, role: 'TEACHER' });
+const adminClaims = (a) => ({ id: a.id, name: a.name, email: a.email, role: 'SUPER_ADMIN', stamp: passwordStamp(a.passwordHash) });
+const studentClaims = (st) => ({ id: st.id, name: st.name, role: 'STUDENT', groupId: st.groupId });
 
 // ==================== 1. المعلم والسنتر ====================
 exports.teacherRegister = async (req, res) => {
@@ -25,13 +33,13 @@ exports.teacherRegister = async (req, res) => {
     if (!phone || !password) {
       return res.status(400).json({ error: 'يرجى إدخال رقم هاتف وكلمة مرور صالحين' });
     }
+    if (!/^01\d{9}$/.test(phone)) return res.status(400).json({ error: 'اكتب رقم موبايل مصري صحيح، 11 رقم' });
+    const problem = passwordProblem(password, phone);
+    if (problem) return res.status(400).json({ error: problem });
 
     const existing = await prisma.teacher.findFirst({
       where: {
-        OR: [
-          { phone },
-          { phone: { contains: phone } }
-        ]
+        phone: { in: [phone, ...getPhoneVariants(phone)] }
       }
     });
 
@@ -51,11 +59,7 @@ exports.teacherRegister = async (req, res) => {
       }
     });
 
-    const token = jwt.sign(
-      { id: teacher.id, name: teacher.name, phone: teacher.phone, role: 'TEACHER' },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    const token = signToken(teacherClaims(teacher));
 
     return res.status(201).json({
       message: 'تم إنشاء حساب المعلم بنجاح',
@@ -64,7 +68,7 @@ exports.teacherRegister = async (req, res) => {
     });
   } catch (err) {
     console.error('Teacher register error:', err);
-    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل المعلم: ' + (err.message || '') });
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل المعلم. جرّب تاني.' });
   }
 };
 
@@ -84,15 +88,10 @@ exports.teacherLogin = async (req, res) => {
       return res.status(400).json({ error: 'يرجى إدخال رقم الموبايل وكلمة المرور بشكل صحيح' });
     }
 
-    // البحث عن المعلم بالرقم النظيف أو باحتواء الرقم
-    let teacher = await prisma.teacher.findFirst({
-      where: {
-        OR: [
-          { phone: phone },
-          { phone: { contains: phone } }
-        ]
-      }
-    });
+    const guard = await guardLogin(req, 'teacher', phone);
+    if (guard.blocked) return sendTooMany(res);
+
+    const teacher = await prisma.teacher.findFirst({ where: { phone: { in: [phone, ...getPhoneVariants(phone)] } } });
 
     if (!teacher) {
       return res.status(400).json({ error: 'بيانات الدخول غير صحيحة، تأكد من رقم الموبايل أو أنشئ حساباً جديداً' });
@@ -107,15 +106,14 @@ exports.teacherLogin = async (req, res) => {
       return res.status(400).json({ error: 'كلمة المرور غير صحيحة، يرجى التأكد والمحاولة مرة أخرى' });
     }
 
-    const token = jwt.sign(
-      { id: teacher.id, name: teacher.name, phone: teacher.phone, role: 'TEACHER' },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    await guard.succeed();
+    const mustChange = isWeak(password);
+    const token = signToken(teacherClaims(teacher), mustChange);
 
     return res.json({
       message: 'تم تسجيل دخول المعلم بنجاح',
       token,
+      mustChangePassword: mustChange,
       user: {
         id: teacher.id,
         name: teacher.name,
@@ -127,7 +125,7 @@ exports.teacherLogin = async (req, res) => {
     });
   } catch (err) {
     console.error('Teacher login error:', err);
-    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل دخول المعلم: ' + (err.message || '') });
+    return res.status(500).json({ error: 'حدث خطأ في الخادم أثناء تسجيل دخول المعلم. جرّب تاني.' });
   }
 };
 
@@ -143,6 +141,9 @@ exports.adminLogin = async (req, res) => {
     const email = String(rawEmail).trim().toLowerCase();
     const password = String(rawPass).trim();
 
+    const guard = await guardLogin(req, 'admin', email);
+    if (guard.blocked) return sendTooMany(res);
+
     const admin = await prisma.admin.findUnique({ where: { email } });
     if (!admin || !admin.passwordHash) {
       return res.status(400).json({ error: 'بيانات دخول الأدمن غير صحيحة' });
@@ -153,20 +154,19 @@ exports.adminLogin = async (req, res) => {
       return res.status(400).json({ error: 'بيانات دخول الأدمن غير صحيحة' });
     }
 
-    const token = jwt.sign(
-      { id: admin.id, name: admin.name, email: admin.email, role: 'SUPER_ADMIN' },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    await guard.succeed();
+    const mustChange = isWeak(password);
+    const token = signToken(adminClaims(admin), mustChange);
 
     return res.json({
       message: 'تم تسجيل دخول مدير المنصة بنجاح 👑',
       token,
+      mustChangePassword: mustChange,
       user: { id: admin.id, name: admin.name, email: admin.email, role: 'SUPER_ADMIN' }
     });
   } catch (err) {
     console.error('Admin login error:', err);
-    return res.status(500).json({ error: 'فشل تسجيل دخول الأدمن: ' + (err.message || '') });
+    return res.status(500).json({ error: 'فشل تسجيل دخول الأدمن. جرّب تاني.' });
   }
 };
 
@@ -188,6 +188,9 @@ exports.studentLogin = async (req, res) => {
     const core = /^01\d{9}$/.test(phone) ? phone.slice(1) : null;
     const variants = [phone, ...(core ? [core, '20' + core, '+20' + core, '0020' + core] : [])];
     const phoneFields = ['phone', 'studentPhone', 'parentPhone'];
+
+    const guard = await guardLogin(req, 'student', phone);
+    if (guard.blocked) return sendTooMany(res);
 
     const candidates = await prisma.student.findMany({
       where: {
@@ -216,23 +219,24 @@ exports.studentLogin = async (req, res) => {
 
     // نفس الرقم ممكن يكون مسجل عند أكثر من مدرس (أو لإخوة)، فنختار الحساب اللي كلمة سره مطابقة
     const password = String(rawPass).trim();
-    let student = null;
+    const matched = [];
     for (const s of approved) {
-      if (s.passwordHash && await bcrypt.compare(password, String(s.passwordHash))) {
-        student = s;
-        break;
-      }
+      if (s.passwordHash && await bcrypt.compare(password, String(s.passwordHash))) matched.push(s);
     }
+    const student = matched[0] || null;
 
     if (!student) {
-      return res.status(400).json({ error: 'كلمة المرور غير صحيحة. لو المدرس هو اللي سجّلك، كلمة المرور الافتراضية 123456.' });
+      return res.status(400).json({ error: 'كلمة المرور غير صحيحة. لو نسيتها، اطلب من مدرسك يعملك واحدة جديدة.' });
     }
 
-    const token = jwt.sign(
-      { id: student.id, name: student.name, role: 'STUDENT', groupId: student.groupId },
-      JWT_SECRET,
-      { expiresIn: '30d' }
-    );
+    await guard.succeed();
+    const mustChange = isWeak(password);
+    // نفس الطالب عند كذا مدرس بنفس كلمة المرور: بنوحّد الهاش، وده اللي بيربط حساباته ببعض (studentIdentity)
+    const twins = matched.filter(s => s.passwordHash !== student.passwordHash && !firstNamesDiffer(s.name, student.name));
+    if (!mustChange && twins.length > 0) {
+      await prisma.student.updateMany({ where: { id: { in: twins.map(s => s.id) } }, data: { passwordHash: student.passwordHash } });
+    }
+    const token = signToken(studentClaims(student), mustChange);
 
     const user = {
       id: student.id,
@@ -249,6 +253,7 @@ exports.studentLogin = async (req, res) => {
     return res.json({
       message: 'تم تسجيل دخول الطالب بنجاح! 🎓',
       token,
+      mustChangePassword: mustChange,
       user,
       student: user
     });
@@ -281,6 +286,7 @@ exports.getMe = async (req, res) => {
         where: { id },
         include: { group: { include: { teacher: { select: { name: true, centerName: true } } } } }
       });
+      if (!student) return res.status(401).json({ error: 'الحساب ده مابقاش موجود' });
       return res.json({
         user: {
           id: student.id,
@@ -296,5 +302,53 @@ exports.getMe = async (req, res) => {
     return res.status(400).json({ error: 'نوع الحساب غير معروف' });
   } catch (err) {
     return res.status(500).json({ error: 'فشل التحقق من الجلسة' });
+  }
+};
+
+// ==================== 5. تغيير كلمة المرور ====================
+exports.changePassword = async (req, res) => {
+  try {
+    const { id, role } = req.user;
+    const { currentPassword, newPassword } = req.body || {};
+    const model = { SUPER_ADMIN: 'admin', TEACHER: 'teacher', STUDENT: 'student' }[role];
+    if (!model) return res.status(400).json({ error: 'نوع الحساب غير معروف' });
+
+    const account = await prisma[model].findUnique({ where: { id }, ...(role === 'STUDENT' ? { include: { group: true } } : {}) });
+    if (!account) return res.status(401).json({ error: 'الحساب ده مابقاش موجود' });
+
+    const guard = await guardLogin(req, 'change', id);
+    if (guard.blocked) return sendTooMany(res);
+    const current = String(currentPassword ?? '').trim();
+    if (!account.passwordHash || !await bcrypt.compare(current, String(account.passwordHash))) {
+      return res.status(400).json({ error: 'كلمة المرور الحالية مش صح' });
+    }
+    await guard.succeed();
+    const next = String(newPassword ?? '').trim();
+    const problem = next === current ? 'اختار كلمة مرور مختلفة عن الحالية' : passwordProblem(next, account.phone);
+    if (problem) return res.status(400).json({ error: problem });
+
+    const passwordHash = await hashPassword(next);
+    if (role === 'STUDENT') {
+      // حساباته المربوطة عند باقي مدرسينه بتتغيّر معاه. وعند الافتراضية: كل تسجيل ليه لسه عليها
+      const linked = (await findMemberships(account, { group: true })).map(m => m.id);
+      if (isWeak(current)) {
+        const phones = [account.phone, account.studentPhone, account.parentPhone].flatMap(getPhoneVariants);
+        const same = await prisma.student.findMany({
+          where: { status: { not: 'PENDING' }, OR: [{ phone: { in: phones } }, { studentPhone: { in: phones } }, { parentPhone: { in: phones } }] }
+        });
+        for (const s of same) {
+          if (!linked.includes(s.id) && !firstNamesDiffer(s.name, account.name) && s.passwordHash && await bcrypt.compare(current, s.passwordHash)) linked.push(s.id);
+        }
+      }
+      await prisma.student.updateMany({ where: { id: { in: linked } }, data: { passwordHash } });
+    } else {
+      await prisma[model].update({ where: { id }, data: { passwordHash } });
+    }
+
+    const claims = { SUPER_ADMIN: adminClaims, TEACHER: teacherClaims, STUDENT: studentClaims }[role]({ ...account, passwordHash });
+    return res.json({ message: 'كلمة المرور اتغيّرت', token: signToken(claims) });
+  } catch (err) {
+    console.error('Change password error:', err);
+    return res.status(500).json({ error: 'كلمة المرور مااتغيّرتش. جرّب تاني.' });
   }
 };

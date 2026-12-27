@@ -10,6 +10,7 @@ router.use(requireAdmin);
 router.get('/stats', adminController.getPlatformStats);
 router.get('/teachers', adminController.getAllTeachers);
 router.post('/teachers/:id/activate', adminController.activatePlan);
+router.post('/teachers/:id/reset-password', adminController.resetTeacherPassword);
 router.get('/pilot', adminController.getPilotMetrics);
 router.get('/payments', adminController.getSubscriptionPayments);
 router.get('/payments/:id/receipt', adminController.getPaymentReceipt);

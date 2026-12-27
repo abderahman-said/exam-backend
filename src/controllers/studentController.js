@@ -484,6 +484,10 @@ exports.getAIStatus = async (req, res) => {
 // حفظ وتحديث مفاتيح الـ API للذكاء الاصطناعي الحقيقي
 exports.saveAIConfig = async (req, res) => {
   try {
+    // Vercel: ملفات السيرفر للقراءة بس، والمفتاح كان بيضيع
+    if (process.env.VERCEL) {
+      return res.status(400).json({ error: 'على Vercel المفتاح بيتحفظ من إعدادات مشروع الباك: Settings ثم Environment Variables، باسم GEMINI_API_KEY، وبعدها Redeploy.' });
+    }
     const { geminiKey, openaiKey } = req.body;
     const status = updateApiKeyConfig({ geminiKey, openaiKey });
     return res.json({ success: true, message: 'تم حفظ إعدادات الذكاء الاصطناعي بنجاح', status });

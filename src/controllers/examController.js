@@ -266,7 +266,7 @@ exports.createExam = async (req, res) => {
       : await createExam;
 
     // ربط المجموعات المختارة وتوليد أكواد للطلاب
-    let groupIdsArray = Array.isArray(groupIds) ? groupIds : (groupIds ? [groupIds] : []);
+    let groupIdsArray = await ownGroupIds(req.user.id, groupIds);
     if (groupIdsArray.length === 0) {
       const allTeacherGroups = await prisma.group.findMany({ where: { teacherId: req.user.id } });
       groupIdsArray = allTeacherGroups.map(g => g.id);
@@ -307,6 +307,25 @@ exports.createExam = async (req, res) => {
     return res.status(500).json({ error: 'فشل إنشاء الامتحان، تأكد من صحة البيانات والملف' });
   }
 };
+
+// حذف امتحان بكل نتايجه. صور الورقة بتفضل لأن نسخة الامتحان المتكررة ممكن تكون بتستخدمها
+exports.deleteExam = async (req, res) => {
+  try {
+    const { count } = await prisma.exam.deleteMany({ where: { id: req.params.id, teacherId: req.user.id } });
+    if (count === 0) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    return res.json({ message: 'الامتحان اتحذف' });
+  } catch (err) {
+    console.error('Delete exam error:', err);
+    return res.status(500).json({ error: 'الامتحان مااتحذفش. جرّب تاني.' });
+  }
+};
+
+/** المجموعات المطلوبة اللي بتاعة المعلم فعلاً */
+async function ownGroupIds(teacherId, groupIds) {
+  const ids = (Array.isArray(groupIds) ? groupIds : [groupIds]).filter(id => typeof id === 'string' && id);
+  if (ids.length === 0) return [];
+  return (await prisma.group.findMany({ where: { id: { in: ids }, teacherId }, select: { id: true } })).map(g => g.id);
+}
 
 // قائمة امتحانات المدرس
 exports.getTeacherExams = async (req, res) => {
@@ -711,7 +730,7 @@ exports.logCheatEvent = async (req, res) => {
     const { reason } = req.body;
 
     const attempt = await prisma.examAttempt.update({
-      where: { id: attemptId },
+      where: { id: attemptId, isCompleted: false },
       data: {
         tabSwitchCount: { increment: 1 }
       }
@@ -1341,13 +1360,27 @@ async function logScanReview({ readingId, teacherId, examId, answers }) {
   }
 }
 
+/** نتايج متسجلة لنفس الطالب: نفس الاسم، ومفيش رقمين مختلفين يقولوا إنهم طالبين */
+async function findSavedPapers(examId, name, phone) {
+  const attempts = await prisma.examAttempt.findMany({
+    where: { examId, isCompleted: true },
+    select: { id: true, studentName: true, parentPhone: true, score: true, student: { select: { phone: true, studentPhone: true, parentPhone: true } } }
+  });
+  const mine = getPhoneVariants(phone);
+  return attempts.filter(a => {
+    if (normalizeArabicText(a.studentName) !== normalizeArabicText(name)) return false;
+    const theirs = [a.parentPhone, a.student?.phone, a.student?.studentPhone, a.student?.parentPhone].flatMap(getPhoneVariants);
+    return mine.length === 0 || theirs.length === 0 || mine.some(p => theirs.includes(p));
+  });
+}
+
 // أقل من كده نطلب من المعلم يراجع القراءة قبل التسجيل
 const MIN_SCAN_CONFIDENCE = 70;
 
 exports.omrScanSubmit = async (req, res) => {
   try {
     const { id } = req.params;
-    let { studentName, parentPhone, answers = [], modelCode = 'A', confirmed = false, readingId, images, imageBase64, imageMimeType = 'image/jpeg' } = req.body;
+    let { studentName, parentPhone, answers = [], modelCode = 'A', confirmed = false, replace = false, readingId, images, imageBase64, imageMimeType = 'image/jpeg' } = req.body;
 
     let paperModel = normalizeModelCode(modelCode);
     if (!paperModel) {
@@ -1466,6 +1499,10 @@ exports.omrScanSubmit = async (req, res) => {
       } else if (visionResult.confidence !== null && visionResult.confidence < MIN_SCAN_CONFIDENCE) {
         reasons.push('الصورة مش واضحة كفاية');
       }
+      if (studentName?.trim() && nameReasons.length === 0) {
+        const [old] = await findSavedPapers(exam.id, studentName, parentPhone);
+        if (old) nameReasons.push(`فيه نتيجة متسجلة باسم ${old.studentName} (${old.score} من ${exam.totalDegree}). لو دي نفس الورقة، قفل الشاشة دي وكمّل`);
+      }
       const doubtful = reasons.length > 0;
       reasons.unshift(...nameReasons);
       const { pilotMode } = await getPlatformConfig();
@@ -1500,6 +1537,17 @@ exports.omrScanSubmit = async (req, res) => {
       : (visionResult?.studentName || `طالب بابل شيت #${Math.floor(1000 + Math.random() * 9000)}`);
     const phone = (parentPhone && parentPhone.trim()) ? parentPhone.trim() : (visionResult?.phone || '');
 
+    // نفس الطالب مرتين كان بيتحسب طالبين في المتوسط والكشف
+    const saved = await findSavedPapers(exam.id, name, phone);
+    if (saved.length > 0 && !replace) {
+      return res.status(409).json({
+        duplicate: true,
+        error: `${saved[0].studentName} ليه نتيجة متسجلة في الامتحان ده (${saved[0].score} من ${exam.totalDegree}). الورقة لم تُسجل.`,
+        studentName: saved[0].studentName,
+        score: saved[0].score
+      });
+    }
+
     let score = 0;
     const answersToCreate = [];
     const answersBreakdown = [];
@@ -1530,26 +1578,26 @@ exports.omrScanSubmit = async (req, res) => {
       });
     });
 
-    score = Math.round(score * 10) / 10;
+    score = Math.round(score * 100) / 100;
 
-    const attempt = await prisma.examAttempt.create({
-      data: {
-        examId: exam.id,
-        studentName: name,
-        parentPhone: phone,
-        score,
-        totalDegree: exam.totalDegree,
-        isCompleted: true,
-        submittedAt: new Date(),
-        tabSwitchCount: 0 // ورقي
-      }
-    });
-
-    if (answersToCreate.length > 0) {
-      await prisma.studentAnswer.createMany({
-        data: answersToCreate.map(a => ({ ...a, attemptId: attempt.id }))
+    // القديمة بتتشال والجديدة بتتسجل بإجاباتها مع بعض، يا كله يا بلاش
+    const attempt = await prisma.$transaction(async (tx) => {
+      if (saved.length > 0) await tx.examAttempt.deleteMany({ where: { id: { in: saved.map(a => a.id) } } });
+      const created = await tx.examAttempt.create({
+        data: {
+          examId: exam.id,
+          studentName: name,
+          parentPhone: phone,
+          score,
+          totalDegree: exam.totalDegree,
+          isCompleted: true,
+          submittedAt: new Date(),
+          tabSwitchCount: 0 // ورقي
+        }
       });
-    }
+      await tx.studentAnswer.createMany({ data: answersToCreate.map(a => ({ ...a, attemptId: created.id })) });
+      return created;
+    });
 
     if (visionResult) {
       await logScanReading({ ...scanLog, outcome: 'AUTO', answers });
@@ -1891,7 +1939,8 @@ exports.duplicateExam = async (req, res) => {
     // تحديد المجموعات المستهدفة
     let targetGroupIds = [];
     if (Array.isArray(groupIds) && groupIds.length > 0) {
-      targetGroupIds = groupIds;
+      targetGroupIds = await ownGroupIds(req.user.id, groupIds);
+      if (targetGroupIds.length === 0) return res.status(400).json({ error: 'اختار مجموعة من مجموعاتك' });
     } else {
       targetGroupIds = sourceExam.groups.map(g => g.groupId);
     }
@@ -1954,7 +2003,7 @@ exports.duplicateExam = async (req, res) => {
   } catch (err) {
     if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
     console.error('Duplicate exam error:', err);
-    return res.status(500).json({ error: 'فشل تكرار الامتحان: ' + err.message });
+    return res.status(500).json({ error: 'فشل تكرار الامتحان. جرّب تاني.' });
   }
 };
 

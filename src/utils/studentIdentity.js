@@ -24,16 +24,23 @@ function getPhoneVariants(phone) {
   return [...variants].filter(Boolean);
 }
 
+const isTrusted = (other, student) => other.group?.teacherId === student.group?.teacherId
+  || Boolean(other.passwordHash) && other.passwordHash === student.passwordHash;
+
 const phonesOf = (student) => [...new Set([student.phone, student.studentPhone, student.parentPhone].flatMap(getPhoneVariants))];
 
-/** تسجيلات نفس الطالب عند كل مدرسينه: نفس الرقم ونفس الاسم الأول */
+/**
+ * تسجيلات نفس الطالب عند كل مدرسينه: نفس الرقم ونفس الاسم الأول. student لازم يكون معاه group.
+ * عند مدرس تاني لازم كمان نفس هاش كلمة المرور (بيتوحّد لما الطالب يدخل بيها)، وإلا أي حد يعمل
+ * حساب معلم ويسجّل طالب بنفس الرقم والاسم كان هيشوف نتايج الطالب الحقيقي
+ */
 async function findMemberships(student, include) {
   const phones = phonesOf(student);
   const matches = await prisma.student.findMany({
     where: { OR: [{ id: student.id }, { phone: { in: phones } }, { studentPhone: { in: phones } }, { parentPhone: { in: phones } }] },
     include
   });
-  return matches.filter(s => s.id === student.id || !firstNamesDiffer(s.name, student.name));
+  return matches.filter(s => s.id === student.id || (!firstNamesDiffer(s.name, student.name) && isTrusted(s, student)));
 }
 
 /**
@@ -56,7 +63,7 @@ async function findOwnAttempts(student, memberships, { include, attemptId } = {}
       ...(attemptId ? { id: attemptId } : {}),
       OR: [
         { studentId: { in: ids } },
-        { studentId: null, parentPhone: { in: phonesOf(student) } },
+        { studentId: null, parentPhone: { in: phonesOf(student) }, exam: { teacherId: { in: teacherIds } } },
         ...(name && uniqueAt.length > 0
           ? [{ studentId: null, studentName: { equals: name, mode: 'insensitive' }, exam: { teacherId: { in: uniqueAt } } }]
           : [])
@@ -68,4 +75,4 @@ async function findOwnAttempts(student, memberships, { include, attemptId } = {}
   return attempts.filter(a => a.studentId || !firstNamesDiffer(a.studentName, student.name));
 }
 
-module.exports = { getPhoneVariants, findMemberships, findOwnAttempts };
+module.exports = { getPhoneVariants, isTrusted, findMemberships, findOwnAttempts };

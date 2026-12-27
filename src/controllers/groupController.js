@@ -3,7 +3,27 @@ const bcrypt = require('bcryptjs');
 const { extractStudentsFromPaperImage } = require('../services/aiTutorService');
 const { AI_KIND, trackAI } = require('../utils/aiUsage');
 const { getStudentLimit } = require('../utils/subscription');
+const { normalizePhone } = require('../utils/phone');
+const { passwordProblem, temporaryPassword, hashTemporary, defaultHashes } = require('../utils/passwords');
 const { readStudentSheet } = require('../utils/studentSheet');
+
+const readPhone = (value) => normalizePhone(value).replace(/[^0-9]/g, '');
+const safeStudent = ({ passwordHash, ...student }) => student;
+
+/** بيانات طالب من الفورم: الاسم والأرقام نضيفة، أو رسالة خطأ */
+function readStudent({ name, parentPhone, studentPhone }) {
+  const student = { name: String(name || '').trim(), parentPhone: readPhone(parentPhone), studentPhone: readPhone(studentPhone) };
+  if (!student.name || !student.parentPhone) return { error: 'اسم الطالب ورقم ولي الأمر مطلوبان' };
+  if ([student.parentPhone, student.studentPhone].some(p => p && p.length < 8)) return { error: `رقم الموبايل بتاع ${student.name} ناقص. راجعه.` };
+  return { student: { ...student, phone: student.studentPhone || student.parentPhone } };
+}
+
+/** كلمة مرور مختلفة لكل طالب: { rows للحفظ, credentials للمعلم يوزّعها } */
+async function withPasswords(students) {
+  const credentials = students.map(s => ({ name: s.name, phone: s.phone, parentPhone: s.parentPhone, password: temporaryPassword() }));
+  const hashes = await Promise.all(credentials.map(c => hashTemporary(c.password)));
+  return { rows: students.map((s, i) => ({ ...s, passwordHash: hashes[i] })), credentials };
+}
 
 // جلب معلومات المجموعة العامة لصفحة تسجيل الطالب الذاتية (بدون تسجيل دخول)
 exports.publicGetGroupInfo = async (req, res) => {
@@ -45,10 +65,11 @@ exports.studentSelfRegister = async (req, res) => {
     if (!name || !parentPhone) {
       return res.status(400).json({ error: 'اسم الطالب ورقم ولي الأمر (واتساب) مطلوبان' });
     }
-    const chosenPassword = password ? String(password).trim() : '';
-    if (chosenPassword && chosenPassword.length < 6) {
-      return res.status(400).json({ error: 'كلمة المرور لازم تكون 6 حروف أو أرقام على الأقل' });
-    }
+    const chosenPassword = String(password || '').trim();
+    const problem = passwordProblem(chosenPassword, readPhone(studentPhone) || readPhone(parentPhone));
+    if (problem) return res.status(400).json({ error: problem });
+    const { student: details, error } = readStudent({ name, parentPhone, studentPhone });
+    if (error) return res.status(400).json({ error });
 
     const group = await prisma.group.findUnique({
       where: { id: groupId },
@@ -60,8 +81,7 @@ exports.studentSelfRegister = async (req, res) => {
     }
 
     // تنظيف أرقام الهواتف
-    let cleanParentPhone = parentPhone.trim().replace(/[^0-9]/g, '');
-    let cleanStudentPhone = studentPhone ? studentPhone.trim().replace(/[^0-9]/g, '') : '';
+    const { parentPhone: cleanParentPhone, studentPhone: cleanStudentPhone } = details;
 
     // التحقق من عدم وجود تسجيل مسبق بنفس الاسم ورقم ولي الأمر في نفس المجموعة
     const existing = await prisma.student.findFirst({
@@ -85,8 +105,7 @@ exports.studentSelfRegister = async (req, res) => {
       });
     }
 
-    // كلمة المرور اللي اختارها الطالب، أو الافتراضية 123456 لو الواجهة القديمة لم ترسلها
-    const passHash = await bcrypt.hash(chosenPassword || '123456', 10);
+    const passHash = await bcrypt.hash(chosenPassword, 10);
 
     const newStudent = await prisma.student.create({
       data: {
@@ -106,7 +125,7 @@ exports.studentSelfRegister = async (req, res) => {
     });
   } catch (err) {
     console.error('Student self-register error:', err);
-    return res.status(500).json({ error: 'فشل إرسال طلب الانضمام: ' + err.message });
+    return res.status(500).json({ error: 'فشل إرسال طلب الانضمام. جرّب تاني.' });
   }
 };
 
@@ -173,8 +192,8 @@ exports.getGroupById = async (req, res) => {
     return res.json({
       group: {
         ...group,
-        students: approvedStudents,
-        pendingStudents,
+        students: approvedStudents.map(safeStudent),
+        pendingStudents: pendingStudents.map(safeStudent),
         pendingCount: pendingStudents.length
       }
     });
@@ -186,11 +205,8 @@ exports.getGroupById = async (req, res) => {
 exports.addStudent = async (req, res) => {
   try {
     const { groupId } = req.params;
-    const { name, studentPhone, parentPhone } = req.body;
-
-    if (!name || !parentPhone) {
-      return res.status(400).json({ error: 'اسم الطالب ورقم ولي الأمر مطلوبان' });
-    }
+    const { student: details, error } = readStudent(req.body || {});
+    if (error) return res.status(400).json({ error });
 
     // تأكد من أن المجموعة تخص المعلم
     const group = await prisma.group.findFirst({
@@ -219,19 +235,10 @@ exports.addStudent = async (req, res) => {
       });
     }
 
-    const defaultPassHash = await bcrypt.hash('123456', 10);
+    const { rows, credentials } = await withPasswords([details]);
+    const student = await prisma.student.create({ data: { ...rows[0], groupId } });
 
-    const student = await prisma.student.create({
-      data: {
-        name: name.trim(),
-        studentPhone: studentPhone ? studentPhone.trim() : '',
-        parentPhone: parentPhone.trim(),
-        passwordHash: defaultPassHash,
-        groupId
-      }
-    });
-
-    return res.status(201).json({ student, message: 'تمت إضافة الطالب بنجاح، وكلمة مروره الافتراضية 123456' });
+    return res.status(201).json({ student: safeStudent(student), credentials, message: 'الطالب اتضاف' });
   } catch (err) {
     console.error('Add student error:', err);
     return res.status(500).json({ error: 'فشل إضافة الطالب' });
@@ -275,28 +282,18 @@ exports.addStudentsBatch = async (req, res) => {
       });
     }
 
-    const defaultPassHash = await bcrypt.hash('123456', 10);
-    const created = [];
-
+    const ready = [];
     for (const s of students) {
-      if (s.name && (s.parentPhone || s.studentPhone)) {
-        const student = await prisma.student.create({
-          data: {
-            name: s.name.trim(),
-            studentPhone: s.studentPhone ? s.studentPhone.trim() : '',
-            parentPhone: s.parentPhone ? s.parentPhone.trim() : (s.studentPhone || ''),
-            passwordHash: defaultPassHash,
-            groupId
-          }
-        });
-        created.push(student);
-      }
+      if (!s?.name || !(s.parentPhone || s.studentPhone)) continue;
+      const { student, error } = readStudent({ ...s, parentPhone: s.parentPhone || s.studentPhone });
+      if (error) return res.status(400).json({ error: `${error} محدش اتضاف.` });
+      ready.push(student);
     }
+    if (ready.length === 0) return res.status(400).json({ error: 'يرجى إرسال قائمة طلاب صالحة' });
+    const { rows, credentials } = await withPasswords(ready);
+    const { count } = await prisma.student.createMany({ data: rows.map(s => ({ ...s, groupId })) });
 
-    return res.status(201).json({
-      message: `تمت إضافة ${created.length} طالب بنجاح!`,
-      count: created.length
-    });
+    return res.status(201).json({ message: `تمت إضافة ${count} طالب بنجاح!`, count, credentials });
   } catch (err) {
     console.error('Batch add students error:', err);
     return res.status(500).json({ error: 'فشل استيراد قائمة الطلاب' });
@@ -332,7 +329,7 @@ exports.getPendingStudents = async (req, res) => {
       orderBy: { createdAt: 'desc' }
     });
 
-    return res.json({ pendingStudents });
+    return res.json({ pendingStudents: pendingStudents.map(safeStudent) });
   } catch (err) {
     return res.status(500).json({ error: 'فشل جلب طلبات الانضمام المعلقة' });
   }
@@ -383,7 +380,7 @@ exports.approveStudent = async (req, res) => {
       data: { status: 'APPROVED' }
     });
 
-    return res.json({ message: `تمت الموافقة على الطالب "${student.name}" بنجاح!`, student });
+    return res.json({ message: `تمت الموافقة على الطالب "${student.name}" بنجاح!`, student: safeStudent(student) });
   } catch (err) {
     console.error('Approve student error:', err);
     return res.status(500).json({ error: 'فشل قبول الطالب' });
@@ -448,7 +445,55 @@ exports.approveAllPendingStudents = async (req, res) => {
   }
 };
 
-// رفض طلب انضمام طالب
+// تعديل بيانات طالب، أو نقله لمجموعة تانية عند نفس المعلم
+exports.updateStudent = async (req, res) => {
+  try {
+    const { groupId, studentId } = req.params;
+    const mine = { teacherId: req.user.id };
+    const current = await prisma.student.findFirst({ where: { id: studentId, groupId, group: mine } });
+    if (!current) return res.status(404).json({ error: 'الطالب غير موجود في المجموعة دي' });
+
+    const { student, error } = readStudent(req.body || {});
+    if (error) return res.status(400).json({ error });
+    const target = req.body.groupId || groupId;
+    if (target !== groupId && !await prisma.group.findFirst({ where: { id: target, ...mine } })) {
+      return res.status(404).json({ error: 'المجموعة اللي اخترتها مش موجودة' });
+    }
+    const updated = await prisma.student.update({ where: { id: studentId }, data: { ...student, groupId: target } });
+    return res.json({ student: safeStudent(updated), message: 'البيانات اتحفظت' });
+  } catch (err) {
+    console.error('Update student error:', err);
+    return res.status(500).json({ error: 'البيانات مااتحفظتش. جرّب تاني.' });
+  }
+};
+
+// كلمات مرور جديدة: لطلبة محددين، أو لكل اللي لسه على الافتراضية في المجموعة. بترجع للمعلم مرة واحدة
+exports.resetPasswords = async (req, res) => {
+  try {
+    const { groupId } = req.params;
+    const studentIds = Array.isArray(req.body?.studentIds) ? req.body.studentIds.map(String) : null;
+    const students = await prisma.student.findMany({
+      where: { groupId, group: { teacherId: req.user.id }, status: { not: 'PENDING' }, ...(studentIds ? { id: { in: studentIds } } : {}) },
+      orderBy: { name: 'asc' }
+    });
+    let chosen = students;
+    if (!studentIds) {
+      const weak = await defaultHashes(students.map(s => s.passwordHash));
+      chosen = students.filter(s => !s.passwordHash || weak.has(s.passwordHash));
+    }
+    if (chosen.length === 0) {
+      return studentIds ? res.status(404).json({ error: 'الطالب غير موجود في المجموعة دي' }) : res.json({ credentials: [] });
+    }
+    const { rows, credentials } = await withPasswords(chosen.map(s => ({ id: s.id, name: s.name, phone: s.studentPhone || s.phone || s.parentPhone, parentPhone: s.parentPhone })));
+    await prisma.$transaction(rows.map(s => prisma.student.update({ where: { id: s.id }, data: { passwordHash: s.passwordHash } })));
+    return res.json({ credentials });
+  } catch (err) {
+    console.error('Reset passwords error:', err);
+    return res.status(500).json({ error: 'كلمات المرور مااتغيّرتش. جرّب تاني.' });
+  }
+};
+
+// رفض طلب انضمام، أو حذف طالب من المجموعة. نتايجه في الامتحانات بتفضل عند المعلم
 exports.rejectStudent = async (req, res) => {
   try {
     const { groupId, studentId } = req.params;
@@ -510,19 +555,17 @@ exports.importStudentsExcel = async (req, res) => {
       });
     }
 
-    const defaultPassHash = await bcrypt.hash('123456', 10);
+    const { rows, credentials } = await withPasswords(students.map(s => ({ ...s, phone: s.studentPhone || s.parentPhone })));
     // كلهم مرة واحدة: لو حصلت مشكلة مايتضافش نصهم بس
     const { count } = await prisma.student.createMany({
-      data: students.map(s => ({
+      data: rows.map(s => ({
         ...s,
-        phone: s.studentPhone || s.parentPhone,
-        passwordHash: defaultPassHash,
         groupId,
         status: 'APPROVED'
       }))
     });
 
-    return res.status(201).json({ message: `تم استيراد ${count} طالب بنجاح من ملف الإكسل!`, count });
+    return res.status(201).json({ message: `تم استيراد ${count} طالب بنجاح من ملف الإكسل!`, count, credentials });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('Import excel error:', err);

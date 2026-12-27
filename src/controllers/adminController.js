@@ -1,4 +1,5 @@
 const prisma = require('../prisma');
+const { temporaryPassword, hashTemporary } = require('../utils/passwords');
 const { DAY_MS, daysUntil, PAYMENT_KIND, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
 const { getPlatformConfig, parseConfigPatch, savePlatformConfig, isMissingTable } = require('../utils/platformConfig');
 const { describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
@@ -194,6 +195,19 @@ exports.activatePlan = async (req, res) => {
   } catch (err) {
     console.error('Activate plan error:', err);
     return res.status(500).json({ error: 'فشل تفعيل الباقة' });
+  }
+};
+
+// معلم نسي كلمة المرور: بيكلّم الإدارة، والكلمة الجديدة بتظهر هنا مرة واحدة
+exports.resetTeacherPassword = async (req, res) => {
+  try {
+    const password = temporaryPassword();
+    const { count } = await prisma.teacher.updateMany({ where: { id: req.params.id }, data: { passwordHash: await hashTemporary(password) } });
+    if (count === 0) return res.status(404).json({ error: 'المعلم غير موجود' });
+    return res.json({ password });
+  } catch (err) {
+    console.error('Reset teacher password error:', err);
+    return res.status(500).json({ error: 'كلمة المرور مااتغيّرتش. جرّب تاني.' });
   }
 };
 

@@ -1,8 +1,21 @@
 const jwt = require('jsonwebtoken');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'smart-exam-secret-key-2026';
+const crypto = require('crypto');
+const prisma = require('../prisma');
+const { JWT_SECRET } = require('../utils/jwtSecret');
 
-function requireAuth(req, res, next) {
+// بصمة كلمة المرور جوه توكن الأدمن: تغييرها بيقفل كل الجلسات القديمة
+const passwordStamp = (passwordHash) => crypto.createHash('sha256').update(String(passwordHash)).digest('hex').slice(0, 16);
+
+// mustChange: داخل بكلمة مرور افتراضية، فمايشوفش حاجة قبل ما يغيّرها
+const requireAuth = (req, res, next) => authenticate(req, res, () => {
+  if (req.user.mustChange) {
+    return res.status(403).json({ error: 'غيّر كلمة المرور الأول علشان تكمّل.', passwordChangeRequired: true });
+  }
+  next();
+});
+
+function authenticate(req, res, next) {
   let token = null;
 
   // 1. فحص الهيدر Authorization: Bearer <token>
@@ -35,9 +48,17 @@ function requireAuth(req, res, next) {
 }
 
 function requireAdmin(req, res, next) {
-  requireAuth(req, res, () => {
+  requireAuth(req, res, async () => {
     if (req.user.role !== 'SUPER_ADMIN') {
       return res.status(403).json({ error: 'غير مسموح. هذه الصفحة مخصصة لمدير المنصة فقط (Super Admin).' });
+    }
+    try {
+      const admin = await prisma.admin.findUnique({ where: { id: req.user.id }, select: { passwordHash: true } });
+      if (!admin || req.user.stamp !== passwordStamp(admin.passwordHash)) {
+        return res.status(401).json({ error: 'جلسة الدخول منتهية، سجّل الدخول تاني' });
+      }
+    } catch (err) {
+      return next(err);
     }
     next();
   });
@@ -104,6 +125,8 @@ function requireStudent(req, res, next) {
 }
 
 module.exports = {
+  authenticate,
+  passwordStamp,
   requireAuth,
   requireAdmin,
   requireTeacher,

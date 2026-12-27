@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const examController = require('../controllers/examController');
-const { requireAuth, requireActiveTeacher, requirePaidPlan } = require('../middlewares/auth');
+const { requireAuth, requireTeacher, requireActiveTeacher, requirePaidPlan } = require('../middlewares/auth');
 const { requireScanCapacity } = require('../middlewares/scanLimit');
 const { uploadImage } = require('../middlewares/upload');
 
@@ -20,6 +20,7 @@ router.post('/ai-check-key', requirePaidPlan, examController.aiCheckKey);
 router.patch('/attempts/:attemptId/answers/:answerId', requireAuth, examController.updateStudentAnswerGrade);
 router.get('/', requireAuth, examController.getTeacherExams);
 router.post('/', requireActiveTeacher, uploadImage.array('paperPages'), examController.createExam);
+router.delete('/:id', requireTeacher, examController.deleteExam);
 router.get('/:id', requireAuth, examController.getExamDetails);
 router.patch('/:id/schedule', requireAuth, examController.updateExamSchedule);
 router.get('/:id/export-excel', requireAuth, examController.exportToExcel);

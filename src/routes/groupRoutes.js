@@ -21,6 +21,9 @@ router.post('/:groupId/ai-extract-students', requirePaidPlan, uploadImage.single
 router.get('/:groupId/pending-students', groupController.getPendingStudents);
 router.post('/:groupId/students/:studentId/approve', groupController.approveStudent);
 router.post('/:groupId/approve-all', groupController.approveAllPendingStudents);
+router.patch('/:groupId/students/:studentId', groupController.updateStudent);
+router.delete('/:groupId/students/:studentId', groupController.rejectStudent);
+router.post('/:groupId/passwords', groupController.resetPasswords);
 router.delete('/:groupId/students/:studentId/reject', groupController.rejectStudent);
 router.delete('/:id', groupController.deleteGroup);
 

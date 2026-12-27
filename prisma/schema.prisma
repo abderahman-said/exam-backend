@@ -62,6 +62,8 @@ model SubscriptionPayment {
 
   teacher        Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
   receipt        PaymentReceipt?
+
+  @@index([teacherId])
 }
 
 // مصاريف الطالب الشهرية للمعلم. بتفضل في حسابات المعلم حتى لو الطالب اتحذف
@@ -140,6 +142,8 @@ model Group {
   students    Student[]
   exams       ExamGroup[]
   createdAt   DateTime     @default(now())
+
+  @@index([teacherId])
 }
 
 // الطالب (حساب شخصي مستقل للطالب لمتابعة امتحاناته ودرجاته وبنك أخطائه)
@@ -158,6 +162,11 @@ model Student {
   attempts     ExamAttempt[]
   payments     StudentPayment[]
   createdAt    DateTime      @default(now())
+
+  @@index([groupId])
+  @@index([phone])
+  @@index([parentPhone])
+  @@index([studentPhone])
 }
 
 // الامتحان
@@ -180,6 +189,8 @@ model Exam {
   accessCodes    AccessCode[]
   attempts       ExamAttempt[]
   createdAt      DateTime      @default(now())
+
+  @@index([teacherId])
 }
 
 model ExamGroup {
@@ -188,6 +199,8 @@ model ExamGroup {
   exam      Exam   @relation(fields: [examId], references: [id], onDelete: Cascade)
   group     Group  @relation(fields: [groupId], references: [id], onDelete: Cascade)
   @@id([examId, groupId])
+
+  @@index([groupId])
 }
 
 // الأسئلة ومفاتيح الإجابة
@@ -201,6 +214,8 @@ model Question {
   explanation   String?
   exam          Exam            @relation(fields: [examId], references: [id], onDelete: Cascade)
   answers       StudentAnswer[]
+
+  @@index([examId])
 }
 
 // أكواد الدخول للامتحان
@@ -212,6 +227,8 @@ model AccessCode {
   isUsed      Boolean   @default(false)
   usedAt      DateTime?
   exam        Exam      @relation(fields: [examId], references: [id], onDelete: Cascade)
+
+  @@index([examId])
 }
 
 // محاولة دخول الطالب للامتحان
@@ -232,6 +249,10 @@ model ExamAttempt {
   student        Student?        @relation(fields: [studentId], references: [id], onDelete: SetNull)
   answers        StudentAnswer[]
   images         UploadedFile[]
+
+  @@index([examId])
+  @@index([studentId])
+  @@index([parentPhone])
 }
 
 // إجابة الطالب على كل سؤال
@@ -256,6 +277,9 @@ model StudentAnswer {
   
   attempt      ExamAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
   question     Question    @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@index([attemptId])
+  @@index([questionId])
 }
 
 // إعدادات البيع والـ AI (الباقات، واتساب، حد الـ AI) كما في src/utils/platformConfig.js
@@ -278,6 +302,8 @@ model AiUsage {
 
   @@index([studentId, createdAt])
   @@index([createdAt])
+  @@index([teacherId, kind, createdAt])
+  @@index([kind, model])
 }
 
 // نتيجة قراءة كل ورقة بابل شيت، لقياس دقة القراءة
