@@ -2,6 +2,7 @@ const prisma = require('../prisma');
 const { findMemberships, findOwnAttempts } = require('../utils/studentIdentity');
 const { gradingState, hasNoGrade } = require('../utils/gradingState');
 const { reviewItem, STATE } = require('../utils/answerReview');
+const { attendanceSummary } = require('./attendanceController');
 const { feeMonths } = require('./studentPaymentController');
 
 const MISTAKES = 8;
@@ -145,6 +146,7 @@ exports.getStudentProfile = async (req, res) => {
         .map(([type, t]) => ({ type, questions: t.questions, percentage: percent(t.earned, t.total) }))
         .sort((a, b) => a.percentage - b.percentage),
       mistakes: mistakes.slice(0, MISTAKES),
+      attendance: await attendanceSummary(memberships.map(m => m.id)),
       fees: feeMonths(teacher, student, payments)
     });
   } catch (err) {

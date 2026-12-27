@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const groupController = require('../controllers/groupController');
 const { getStudentProfile } = require('../controllers/studentProfileController');
+const attendance = require('../controllers/attendanceController');
 const { requireTeacher, requirePaidPlan } = require('../middlewares/auth');
 const { uploadImage, uploadSheet } = require('../middlewares/upload');
 
@@ -15,6 +16,9 @@ router.use(requireTeacher);
 router.get('/', groupController.getGroups);
 router.post('/', groupController.createGroup);
 router.get('/students/:studentId/profile', getStudentProfile);
+router.get('/:groupId/attendance', attendance.getAttendance);
+router.put('/:groupId/attendance/:day', attendance.saveAttendance);
+router.delete('/:groupId/attendance/:day', attendance.deleteAttendance);
 router.get('/:id', groupController.getGroupById);
 router.post('/:groupId/students', groupController.addStudent);
 router.post('/:groupId/students/batch', groupController.addStudentsBatch);
