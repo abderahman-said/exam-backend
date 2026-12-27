@@ -244,7 +244,7 @@ const failed = (maxDegree, reviewReason, transcription = '') => ({
   score: 0, maxDegree, needsReview: true, reviewReason, points: [], transcription, graded: false
 });
 
-const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items, (group, options) => askGemini({
+const askForEssays = (items, models, { subject, deadline }) => askTogether(items, (group, options) => askGemini({
   system: ESSAY_SYSTEM,
   parts: [
     ...group.flatMap((e, i) => [
@@ -262,6 +262,22 @@ const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items
   ],
   schema: ESSAY_SCHEMA, models, deadline, ...options
 }), readEssayMarks, (r, e) => marksInOrder(r, e.rubric) !== null);
+
+/**
+ * المكتوب في طلب والمصوّر في طلب، في نفس الوقت: لما بيتبعتوا مع بعض، الموديل بيرد على الصورة وينسى المكتوب.
+ * null: ماتصحّحتش. ولو الطلبات كلها وقعت بيرمي الخطأ
+ */
+async function lookAtEssays(items, models, options) {
+  const groups = [items.filter(e => !e.image), items.filter(e => e.image)].filter(g => g.length > 0);
+  const looks = await Promise.allSettled(groups.map(group => askForEssays(group, models, options)));
+  if (looks.every(l => l.status === 'rejected')) throw looks[0].reason;
+  const marks = new Map();
+  looks.forEach((look, g) => {
+    if (look.status === 'fulfilled') look.value.forEach((m, i) => marks.set(groups[g][i], m));
+    else console.error('Essay look failed:', look.reason.message);
+  });
+  return items.map(item => marks.get(item) || null);
+}
 
 // درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية. الصورة بتتقري مرتين دايماً: غلطة في قراية رقم بتغيّر الدرجة
 const isCertain = (marks, item) => !item.image && marks.confidence === 'HIGH' && marks.evidenceFound
