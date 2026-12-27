@@ -70,10 +70,11 @@ async function callModel(model, { system, parts, schema, thinkingLevel, check },
 }
 
 // رد JSON على شكل schema بالظبط، أو خطأ. مفيش رد بديل متألّف
-// بيرجع { answer, model }. check: يتأكد إن الرد كامل، ولو مش كامل بنجرب الموديل اللي بعده
+// بيرجع { answer, model }. check: يتأكد إن الرد كامل، ولو مش كامل بنجرب الموديل اللي بعده.
+// stopOnBadReply: اللي بينادي عنده حل أسرع من إننا نستنى موديل تاني
 async function askGemini({
   models = FIRST_LOOK, thinkingLevel = 'MEDIUM', callTimeoutMs = CALL_TIMEOUT_MS, slowAfterMs = SLOW_AFTER_MS,
-  deadline = Date.now() + callTimeoutMs, check = () => true, ...request
+  deadline = Date.now() + callTimeoutMs, check = () => true, stopOnBadReply = false, ...request
 }) {
   if (!isConfigured()) throw new Error('GEMINI_API_KEY is missing');
   const queue = [...models.filter(m => !isResting(m)), ...models.filter(isResting)];
@@ -130,7 +131,8 @@ async function askGemini({
           if (err.waitMs) waiting.push({ model, at: Date.now() + err.waitMs });
           lastError = new Error(`Gemini (${model}) ${err.message}`);
           console.warn(lastError.message);
-          askNext();
+          if (err.badReply && stopOnBadReply) settle(reject, Object.assign(lastError, { badReply: true }));
+          else askNext();
         });
     };
 
