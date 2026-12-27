@@ -1,6 +1,7 @@
 const prisma = require('../prisma');
 const { DAY_MS, daysUntil, PAYMENT_KIND, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
 const { getPlatformConfig, parseConfigPatch, savePlatformConfig, isMissingTable } = require('../utils/platformConfig');
+const { describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
 const { AI_KIND, costEGP } = require('../utils/aiUsage');
 
 // نتابع المعلم من أسبوع قبل ميعاد الانتهاء لحد شهر بعده
@@ -212,6 +213,7 @@ exports.getPilotMetrics = async (req, res) => {
       prisma.aiUsage.groupBy({
         by: ['teacherId', 'kind'],
         where: { createdAt },
+        _count: { _all: true },
         _sum: { inputTokens: true, outputTokens: true }
       }),
       prisma.teacher.findMany({
@@ -233,6 +235,7 @@ exports.getPilotMetrics = async (req, res) => {
       // ورق وصل للقراءة فعلاً (من غير أعطال الخدمة)
       const papers = count(r => r.outcome !== 'ERROR');
       const aiCost = cost(usageRows);
+      const essayRows = usageRows.filter(r => r.kind === AI_KIND.ESSAY);
       return {
         papers,
         clearRate: papers > 0 ? count(r => r.outcome !== 'ERROR' && r.outcome !== 'FAILED' && !r.doubtful) / papers : null,
@@ -242,6 +245,8 @@ exports.getPilotMetrics = async (req, res) => {
         accuracy: reviewedAnswers > 0 ? 1 - corrected / reviewedAnswers : null,
         aiCostEGP: aiCost,
         scanCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.OMR)),
+        essays: essayRows.reduce((n, r) => n + r._count._all, 0),
+        essayCostEGP: cost(essayRows),
         chatCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.CHAT || r.kind === AI_KIND.EXPLAIN)),
         students,
         aiCostPerStudentEGP: students > 0 ? aiCost / students : null
@@ -296,9 +301,20 @@ exports.getSubscriptionPayments = async (req, res) => {
       },
       orderBy: { createdAt: 'desc' }
     });
-    return res.json({ payments });
+    const receipts = await describeReceipts('SUBSCRIPTION', payments);
+    return res.json({ payments: payments.map(p => ({ ...p, ...receipts.get(p.id) })) });
   } catch (err) {
+    console.error('Admin payments error:', err);
     return res.status(500).json({ error: 'فشل جلب المدفوعات' });
+  }
+};
+
+// صورة إيصال تحويل المعلم
+exports.getPaymentReceipt = async (req, res) => {
+  try {
+    return await sendReceipt(res, 'SUBSCRIPTION', req.params.id);
+  } catch (err) {
+    return sendPaymentError(res, err, 'Admin receipt');
   }
 };
 
@@ -396,7 +412,15 @@ exports.getPlatformSettings = async (req, res) => {
 exports.updatePlatformSettings = async (req, res) => {
   try {
     const { instapayAccount, vodafoneCashAccount } = req.body;
-    const config = await savePlatformConfig(parseConfigPatch(req.body));
+    const patch = parseConfigPatch(req.body);
+    if (patch.paymentChannel === 'TRANSFER') {
+      const saved = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
+      const accounts = [instapayAccount ?? saved?.instapayAccount, vodafoneCashAccount ?? saved?.vodafoneCashAccount];
+      if (!accounts.some(a => String(a || '').trim())) {
+        return res.status(400).json({ error: 'اكتب حساب انستاباي أو رقم فودافون كاش، علشان المعلم يعرف يحوّل على إيه' });
+      }
+    }
+    const config = await savePlatformConfig(patch);
 
     const settings = await prisma.systemSetting.upsert({
       where: { id: 'default' },

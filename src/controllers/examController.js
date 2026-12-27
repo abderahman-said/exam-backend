@@ -1,8 +1,6 @@
 const prisma = require('../prisma');
 const ExcelJS = require('exceljs');
 const jwt = require('jsonwebtoken');
-const fs = require('fs');
-const path = require('path');
 const { JWT_SECRET } = require('../middlewares/auth');
 const {
   GENERAL_CODE_NAME,
@@ -13,8 +11,15 @@ const {
 } = require('../utils/accessCodes');
 const { getSubscriptionState, countPapersThisMonth, pickByName, firstNamesDiffer } = require('../utils/subscription');
 const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questionsForModel, buildExamModels } = require('../utils/examModels');
-const { gradeEssayWithVision, gradeTextAnswer, extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
-const { AI_KIND, trackAI } = require('../utils/aiUsage');
+const crypto = require('crypto');
+const { extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
+const { gradeEssay, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
+const {
+  readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, ensureRubric, sumDegrees
+} = require('../services/examGrading');
+const { isConfigured: isAIConfigured } = require('../services/gemini');
+const { AI_KIND, trackAI, trackEssay } = require('../utils/aiUsage');
+const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
 const { toStudentQuestion } = require('../utils/studentQuestion');
 const {
   SHOW_ANSWERS,
@@ -27,6 +32,10 @@ const {
   formatDateTime
 } = require('../utils/examSchedule');
 const { getPlatformConfig } = require('../utils/platformConfig');
+const {
+  fileUrl, newPaper, extractQuestionImage, getPaperPages,
+  saveAnswerImage, getAnswerImages, deleteUnusedAnswerImages, readImage, sendFileError
+} = require('../utils/files');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
 // تدعم كتابة: "ب أ ب ج د" أو "1-ب 2-أ 3-ج" أو "A B C D"
@@ -140,10 +149,9 @@ exports.createExam = async (req, res) => {
       return res.status(400).json({ error: 'عنوان الامتحان مطلوب' });
     }
 
-    let pdfUrl = null;
-    if (req.file) {
-      pdfUrl = `/uploads/${req.file.filename}`;
-    }
+    // صفحات الورقة، وبعدها رسومات الأسئلة
+    const files = newPaper(req.files || [], req.user.id);
+    const pdfUrl = files.length > 0 ? fileUrl(files[0].id) : null;
 
     // تحليل questionsData في حال تم إرسالها كسلسلة نصية JSON من FormData
     let parsedQuestions = [];
@@ -166,6 +174,9 @@ exports.createExam = async (req, res) => {
         const qType = q.type || (q.options ? 'MCQ' : (q.modelAnswer || q.steps ? 'ESSAY' : 'MCQ'));
         const questionTitle = q.text || `السؤال ${index + 1}`;
 
+        const diagram = extractQuestionImage(q.imageUrl || q.diagramUrl, req.user.id);
+        if (diagram.file) files.push(diagram.file);
+
         const payloadObj = {
           type: qType,
           question: questionTitle,
@@ -173,7 +184,7 @@ exports.createExam = async (req, res) => {
           steps: q.steps || q.modelAnswer || '',
           modelAnswer: q.modelAnswer || q.correctAnswer || '',
           explanation: q.explanation || '',
-          imageUrl: q.imageUrl || q.diagramUrl || null
+          imageUrl: diagram.url
         };
 
         const textPayload = JSON.stringify(payloadObj);
@@ -181,7 +192,8 @@ exports.createExam = async (req, res) => {
         return {
           questionIndex: index + 1,
           text: textPayload,
-          correctAnswer: String(q.correctAnswer || q.modelAnswer || 'أ').trim(),
+          // من غير إجابة: الاختياري «أ» زي ما هو، لكن المقالي وأكمل يفضلوا فاضيين علشان يتراجعوا
+          correctAnswer: String(q.correctAnswer || q.modelAnswer || (qType === 'MCQ' ? 'أ' : '')).trim(),
           degree: parseFloat(q.degree) || 1.0,
           explanation: q.explanation || q.steps || q.modelAnswer || ''
         };
@@ -210,8 +222,8 @@ exports.createExam = async (req, res) => {
 
     const totalDegree = questionsToCreate.reduce((sum, q) => sum + (q.degree || 1), 0);
 
-    // إنشاء الامتحان في المعاملة (Transaction)
-    const exam = await prisma.exam.create({
+    // الامتحان وصوره مع بعض: يا يتحفظوا كلهم، يا مايتحفظش حاجة
+    const createExam = prisma.exam.create({
       data: {
         title,
         type,
@@ -230,6 +242,9 @@ exports.createExam = async (req, res) => {
         questions: true
       }
     });
+    const exam = files.length > 0
+      ? (await prisma.$transaction([prisma.uploadedFile.createMany({ data: files }), createExam]))[1]
+      : await createExam;
 
     // ربط المجموعات المختارة وتوليد أكواد للطلاب
     let groupIdsArray = Array.isArray(groupIds) ? groupIds : (groupIds ? [groupIds] : []);
@@ -268,6 +283,7 @@ exports.createExam = async (req, res) => {
     });
   } catch (err) {
     if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
+    if (sendFileError(res, err)) return;
     console.error('Create exam error:', err);
     return res.status(500).json({ error: 'فشل إنشاء الامتحان، تأكد من صحة البيانات والملف' });
   }
@@ -382,6 +398,7 @@ exports.getExamDetails = async (req, res) => {
     attempts.forEach(att => {
       att.answers.forEach(ans => {
         if (ans.needsReview || ans.appealStatus === 'PENDING') {
+          const question = ans.question ? readQuestion(ans.question) : null;
           triageQueue.push({
             answerId: ans.id,
             attemptId: att.id,
@@ -389,9 +406,11 @@ exports.getExamDetails = async (req, res) => {
             studentId: att.studentId,
             questionId: ans.questionId,
             questionIndex: ans.question?.questionIndex,
-            questionText: ans.question?.text,
-            correctAnswer: ans.question?.correctAnswer,
-            answerGiven: ans.answerGiven,
+            questionType: question?.type || 'MCQ',
+            questionText: question?.text || '',
+            questionImageUrl: question?.figureUrl || null,
+            correctAnswer: question?.modelAnswer || ans.question?.correctAnswer || '',
+            studentAnswer: ans.answerGiven,
             answerImageUrl: ans.answerImageUrl,
             degreeEarned: ans.degreeEarned,
             maxDegree: ans.question?.degree || 1,
@@ -406,12 +425,23 @@ exports.getExamDetails = async (req, res) => {
       });
     });
 
+    // اللي زيادة عن الحد يتصحّح تلقائي لو الرصيد رجع (شهر جديد أو باقة أكبر)
+    const waitingFor = (reason) => triageQueue.filter(item => item.reviewReason === reason).length;
+    const overLimitCount = waitingFor(REVIEW.LIMIT);
+    const essayQuota = overLimitCount > 0 ? await getEssayQuota(exam.teacherId) : null;
+    const canGradeOverLimit = essayQuota?.left > 0;
+
     return res.json({
       exam: await withGeneralCodeFirst(exam),
       answersVisibility: answersVisibility(exam),
       models,
       sheetPageSize: SHEET_PAGE_SIZE,
       triageQueue,
+      ungradedCount: waitingFor(REVIEW.UNAVAILABLE) + (canGradeOverLimit ? overLimitCount : 0),
+      essaysOverLimit: canGradeOverLimit ? null : essayQuota && { count: overLimitCount, limit: essayQuota.limit, isFree: essayQuota.isFree },
+      keyWarnings: exam.questions
+        .map(q => ({ questionIndex: q.questionIndex, problem: readQuestion(q).details?.rubric?.modelProblem }))
+        .filter(w => w.problem),
       examAnomalies,
       analytics: {
         totalAttempts,
@@ -582,6 +612,7 @@ exports.studentJoinExam = async (req, res) => {
         title: exam.title,
         type: exam.type,
         pdfUrl: exam.pdfUrl,
+        paperPages: await getPaperPages(exam.pdfUrl),
         durationMins: minutesAllowed(exam),
         totalDegree: exam.totalDegree,
         questions: exam.questions.map(toStudentQuestion)
@@ -626,9 +657,20 @@ exports.uploadAnswerImage = async (req, res) => {
     if (!req.file) {
       return res.status(400).json({ error: 'لم يتم استلام أي صورة' });
     }
-    const imageUrl = `/uploads/${req.file.filename}`;
-    return res.json({ success: true, imageUrl });
+    // المسار ده من غير تسجيل دخول، فالصورة لازم تكون لامتحان مفتوح
+    const attempt = await prisma.examAttempt.findUnique({
+      where: { id: String(req.body.attemptId || '') },
+      include: { exam: true }
+    });
+    if (!attempt) {
+      return res.status(404).json({ error: 'الامتحان مش مفتوح. حدّث الصفحة وادخل بالكود تاني.' });
+    }
+    if (attempt.isCompleted || isSubmissionClosed(attempt.exam)) {
+      return res.status(403).json({ error: 'الامتحان ده اتقفل، فمش هينفع ترفع صور.' });
+    }
+    return res.json({ success: true, imageUrl: await saveAnswerImage(attempt.id, req.file) });
   } catch (err) {
+    if (sendFileError(res, err)) return;
     console.error('Upload answer image error:', err);
     return res.status(500).json({ error: 'فشل رفع صورة ورقة الإجابة' });
   }
@@ -636,10 +678,9 @@ exports.uploadAnswerImage = async (req, res) => {
 
 // تسليم الامتحان وتصحيحه تلقائياً فوراً
 exports.submitExam = async (req, res) => {
-  const trackGrading = (attempt, fn) => trackAI({ kind: AI_KIND.GRADE, teacherId: attempt.exam.teacherId, studentId: attempt.studentId }, fn);
   try {
     const { attemptId } = req.params;
-    const { answers = [] } = req.body; // [{ questionId, answerGiven, answerImageUrl }]
+    const answers = Array.isArray(req.body.answers) ? req.body.answers : []; // [{ questionId, answerGiven, answerImageUrl }]
 
     const attempt = await prisma.examAttempt.findUnique({
       where: { id: attemptId },
@@ -658,7 +699,7 @@ exports.submitExam = async (req, res) => {
     }
 
     if (attempt.isCompleted) {
-      return res.status(400).json({ error: 'تم تسليم هذا الامتحان مسبقاً' });
+      return sendAlreadySubmitted(res, attempt);
     }
 
     if (isSubmissionClosed(attempt.exam)) {
@@ -670,182 +711,163 @@ exports.submitExam = async (req, res) => {
       return res.status(403).json({ error: ALREADY_SUBMITTED, alreadySubmitted: true });
     }
 
-    const questionsMap = new Map();
-    attempt.exam.questions.forEach(q => questionsMap.set(q.id, q));
+    const questions = new Map(attempt.exam.questions.map(q => [q.id, readQuestion(q)]));
+    const answerImages = await getAnswerImages(attempt.id, answers.map(a => a?.answerImageUrl));
 
-    let finalScore = 0;
-    const answersToCreate = [];
-
+    const rows = new Map(); // إجابة واحدة لكل سؤال، حتى لو الطلب فيه السؤال مرتين
+    const open = [];
     for (const ans of answers) {
-      const q = questionsMap.get(ans.questionId);
-      if (q) {
-        let isCorrect = false;
-        let qType = 'MCQ';
-        let parsed = null;
-        try {
-          if (q.text && q.text.startsWith('{')) {
-            parsed = JSON.parse(q.text);
-            if (parsed.type) qType = parsed.type;
-          }
-        } catch (e) {}
+      const question = questions.get(ans?.questionId);
+      if (!question || rows.has(question.id)) continue;
 
-        const studentAns = (ans.answerGiven || '').trim();
-        const answerImageUrl = ans.answerImageUrl || null;
-        let aiFeedback = null;
-        let earned = 0;
+      const answerGiven = String(ans.answerGiven ?? '').trim();
+      const image = answerImages.get(ans.answerImageUrl) || null;
+      const id = crypto.randomUUID();
+      const direct = gradeDirectly(question, answerGiven, Boolean(image));
+      if (!direct) open.push({ id, question, answerGiven, image });
+      rows.set(question.id, {
+        id,
+        attemptId: attempt.id,
+        questionId: question.id,
+        answerGiven,
+        answerImageUrl: image ? ans.answerImageUrl : null,
+        ...(direct || waitingForReview())
+      });
+    }
+    const saved = [...rows.values()];
 
-        if (qType === 'FILL_BLANK') {
-          // تصحيح سؤال أكمل الفراغ بمرونة
-          const normCorrect = normalizeArabicText(q.correctAnswer);
-          const normStudent = normalizeArabicText(studentAns);
-          if (normCorrect && normStudent) {
-            const possibleAnswers = String(q.correctAnswer).split(/[,/،]/).map(s => normalizeArabicText(s));
-            isCorrect = (normCorrect === normStudent) || possibleAnswers.includes(normStudent);
-          }
-
-          // إذا لم يتطابق النص حرفياً وكان الطالب قد كتب إجابة، نستعين بالتحليل الدلالي الذكي
-          // للتفرقة بين الإجابة التي تؤدي نفس المعنى بألفاظ بديلة وبين الإجابة ذات النص المشابه لكنها خاطئة
-          if (!isCorrect && studentAns.length > 0) {
-            try {
-              const grading = await trackGrading(attempt, () => gradeTextAnswer({
-                questionText: parsed?.question || q.text,
-                modelAnswer: q.correctAnswer || '',
-                studentAnswer: studentAns,
-                maxDegree: q.degree,
-                subject: attempt.exam.title,
-                studentName: attempt.studentName
-              }));
-
-              if (grading) {
-                earned = Math.min(q.degree, Math.max(0, parseFloat(grading.score) || 0));
-                isCorrect = earned >= (q.degree * 0.7);
-                aiFeedback = grading.constructiveFeedback || grading.verdict || '';
-              } else {
-                earned = 0;
-                isCorrect = false;
-              }
-            } catch (err) {
-              console.error('Semantic evaluation error for fill-in-blank:', err);
-              earned = 0;
-              isCorrect = false;
-            }
-          } else {
-            earned = isCorrect ? q.degree : 0;
-            if (isCorrect) {
-              aiFeedback = 'إجابة مطابقة لنموذج الحل ✓';
-            }
-          }
-        } else if (qType === 'ESSAY') {
-          // سؤال مقالي / مسألة رياضيات بخطوات
-          // تقييم بالذكاء الاصطناعي بناءً على صورة الورقة أو خطوات الحل المكتوبة
-          if (answerImageUrl || studentAns.length > 0) {
-            try {
-              let grading = null;
-              if (answerImageUrl) {
-                const fullImgPath = path.join(__dirname, '../../uploads', path.basename(answerImageUrl));
-                if (fs.existsSync(fullImgPath)) {
-                  const fileBuffer = fs.readFileSync(fullImgPath);
-                  const imageBase64 = fileBuffer.toString('base64');
-                  const ext = path.extname(fullImgPath).toLowerCase();
-                  const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';
-                  grading = await trackGrading(attempt, () => gradeEssayWithVision({
-                    questionText: parsed?.question || q.text,
-                    modelAnswer: q.correctAnswer || parsed?.steps || '',
-                    maxDegree: q.degree,
-                    imageBase64,
-                    imageMimeType: mimeType,
-                    subject: attempt.exam.title,
-                    studentName: attempt.studentName
-                  }));
-                }
-              }
-
-              if (!grading && studentAns.length > 0) {
-                grading = await trackGrading(attempt, () => gradeTextAnswer({
-                  questionText: parsed?.question || q.text,
-                  modelAnswer: q.correctAnswer || parsed?.steps || '',
-                  studentAnswer: studentAns,
-                  maxDegree: q.degree,
-                  subject: attempt.exam.title,
-                  studentName: attempt.studentName
-                }));
-              }
-
-              if (grading) {
-                earned = Math.min(q.degree, Math.max(0, parseFloat(grading.score) || 0));
-                isCorrect = earned >= (q.degree * 0.5);
-                aiFeedback = grading.constructiveFeedback || grading.verdict || '';
-              } else {
-                earned = 0;
-                isCorrect = false;
-                aiFeedback = 'في انتظار اعتماد ومراجعة المعلم';
-              }
-            } catch (aiErr) {
-              console.error('Error auto-grading essay:', aiErr);
-              earned = 0;
-              isCorrect = false;
-              aiFeedback = 'في انتظار اعتماد ومراجعة المعلم';
-            }
-          } else {
-            earned = 0;
-            isCorrect = false;
-            aiFeedback = 'لم يقدم الطالب إجابة أو خطوات للمسألة';
-          }
-        } else {
-          // MCQ
-          isCorrect = (q.correctAnswer.trim().toLowerCase() === studentAns.toLowerCase());
-          earned = isCorrect ? q.degree : 0;
-        }
-
-        finalScore += earned;
-
-        answersToCreate.push({
-          attemptId: attempt.id,
-          questionId: q.id,
-          answerGiven: studentAns,
-          answerImageUrl,
-          aiFeedback,
-          isCorrect,
-          degreeEarned: earned
-        });
-      }
+    // الإجابات بتتحفظ الأول وبعدها التصحيح: لو التصحيح اتأخر أو وقف، امتحان الطالب مايضيعش
+    const claimed = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.examAttempt.updateMany({
+        where: { id: attemptId, isCompleted: false },
+        data: { score: sumDegrees(saved), isCompleted: true, submittedAt: new Date() }
+      });
+      if (count === 0) return false;
+      await tx.studentAnswer.createMany({ data: saved });
+      return true;
+    });
+    if (!claimed) {
+      return sendAlreadySubmitted(res, attempt);
     }
 
-    finalScore = Math.round(finalScore * 10) / 10;
+    await deleteUnusedAnswerImages(attempt.id, saved.map(a => a.answerImageUrl));
 
-    // حفظ كل الإجابات وتحديث نتيجة المحاولة
-    await prisma.$transaction([
-      prisma.studentAnswer.createMany({
-        data: answersToCreate
-      }),
-      prisma.examAttempt.update({
-        where: { id: attemptId },
-        data: {
-          score: finalScore,
-          isCompleted: true,
-          submittedAt: new Date()
-        }
-      })
-    ]);
+    if (open.length > 0) {
+      await gradeAndSave(open, { exam: attempt.exam, studentId: attempt.studentId });
+      await refreshScore(attempt.id);
+    }
 
-    return res.json({
-      message: 'تم تسليم الامتحان وتصحيحه بنجاح! 🎯',
-      score: finalScore,
-      totalDegree: attempt.exam.totalDegree,
-      showAnswers: attempt.exam.showAnswers,
-      answersVisibility: answersVisibility(attempt.exam),
-      tabSwitchCount: attempt.tabSwitchCount,
-      attemptId: attempt.id,
-      examId: attempt.exam.id,
-      examTitle: attempt.exam.title
-    });
+    return res.json(await submissionResult(attempt));
   } catch (err) {
     console.error('Submit exam error:', err);
     return res.status(500).json({ error: 'حدث خطأ أثناء تسليم الامتحان' });
   }
 };
 
-// تغيير موعد التسليم، أو وقت ظهور الإجابات الصح للطلبة
+// الطالب بيستنى النتيجة قدام الشاشة، فاللي مايلحقش يتصحّح في الوقت ده بيروح للمدرس
+const SUBMIT_GRADING_MS = 90 * 1000;
+
+// إجابات لسه من غير تصحيح: الخدمة كانت واقفة، أو المقالي زيادة عن حد الباقة
+const UNGRADED = [REVIEW.UNAVAILABLE, REVIEW.LIMIT];
+
+// بيحجز للمقالي من رصيد الشهر، واللي مالوش مكان بيتعلّم عليه إنه زيادة عن الحد
+async function reserveEssayEntries(entries, { exam, studentId }) {
+  const essays = entries.filter(e => e.question.type === 'ESSAY');
+  if (essays.length === 0 || !isAIConfigured()) return;
+  try {
+    const usageIds = await reserveEssays(exam.teacherId, essays.length, studentId);
+    usageIds.forEach((usageId, i) => { essays[i].usageId = usageId; });
+    await prisma.studentAnswer.updateMany({
+      where: { id: { in: essays.slice(usageIds.length).map(e => e.id) }, needsReview: true, reviewReason: REVIEW.UNAVAILABLE },
+      data: { reviewReason: REVIEW.LIMIT }
+    });
+  } catch (err) {
+    console.error('Essay quota check failed:', err); // من غير حجز مفيش تصحيح، والإجابة بتستنى المدرس
+  }
+}
+
+async function gradeAndSave(entries, { exam, studentId = null }) {
+  await reserveEssayEntries(entries, { exam, studentId });
+  await gradeOpenAnswers(entries, {
+    subject: exam.title,
+    deadline: Date.now() + SUBMIT_GRADING_MS,
+    track: (fn) => trackAI({ kind: AI_KIND.GRADE, teacherId: exam.teacherId, studentId }, fn),
+    // لو المدرس صحّحها بنفسه في نفس الوقت، قراره هو اللي يمشي
+    onGraded: (id, grade) => prisma.studentAnswer.updateMany({
+      where: { id, needsReview: true, reviewReason: { in: UNGRADED } },
+      data: grade
+    })
+  }).catch(err => console.error('Grading stopped:', err));
+}
+
+async function refreshScore(attemptId, db = prisma) {
+  const answers = await db.studentAnswer.findMany({ where: { attemptId }, select: { degreeEarned: true } });
+  const score = sumDegrees(answers);
+  await db.examAttempt.update({ where: { id: attemptId }, data: { score } });
+  return score;
+}
+
+async function submissionResult({ id, exam }) {
+  const attempt = await prisma.examAttempt.findUnique({
+    where: { id },
+    select: { score: true, tabSwitchCount: true, _count: { select: { answers: { where: { needsReview: true } } } } }
+  });
+  return {
+    message: 'امتحانك اتسلّم',
+    score: attempt.score,
+    totalDegree: exam.totalDegree,
+    pendingReview: attempt._count.answers,
+    showAnswers: exam.showAnswers,
+    answersVisibility: answersVisibility(exam),
+    tabSwitchCount: attempt.tabSwitchCount,
+    attemptId: id,
+    examId: exam.id,
+    examTitle: exam.title
+  };
+}
+
+// النت قطع بعد التسليم والطالب ضغط تاني: نرجّع نتيجته بدل ما يفضل واقف
+async function sendAlreadySubmitted(res, attempt) {
+  return res.status(400).json({ error: 'تم تسليم هذا الامتحان مسبقاً', alreadySubmitted: true, result: await submissionResult(attempt) });
+}
+
+// إعادة تصحيح الإجابات اللي التصحيح التلقائي كان واقف وقتها
+exports.gradePendingAnswers = async (req, res) => {
+  try {
+    if (!isAIConfigured()) {
+      return res.status(503).json({ error: 'التصحيح التلقائي مش متفعّل على الموقع. صحّح الإجابات بنفسك.' });
+    }
+    const exam = await prisma.exam.findFirst({ where: { id: req.params.id, teacherId: req.user.id } });
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+
+    // من غير رصيد، اللي زيادة عن الحد بيستنى المدرس ومابيعطّلش الباقي
+    const waiting = async () => ({
+      attempt: { examId: exam.id }, needsReview: true,
+      reviewReason: { in: (await getEssayQuota(exam.teacherId)).left > 0 ? UNGRADED : [REVIEW.UNAVAILABLE] }
+    });
+    const batch = await prisma.studentAnswer.findMany({ where: await waiting(), include: { question: true }, orderBy: { id: 'asc' }, take: 12 });
+    const entries = await Promise.all(batch.map(async (ans) => ({
+      id: ans.id, question: readQuestion(ans.question), answerGiven: ans.answerGiven, image: await readImage(ans.answerImageUrl)
+    })));
+    await gradeAndSave(entries, { exam });
+    for (const attemptId of new Set(batch.map(ans => ans.attemptId))) await refreshScore(attemptId);
+
+    const inBatch = { id: { in: batch.map(ans => ans.id) } };
+    const left = await waiting();
+    const [remaining, stuck, ungraded, overLimit] = await Promise.all([
+      prisma.studentAnswer.count({ where: left }),
+      prisma.studentAnswer.count({ where: { ...left, ...inBatch } }),
+      prisma.studentAnswer.count({ where: { ...inBatch, needsReview: true, reviewReason: { in: UNGRADED } } }),
+      prisma.studentAnswer.count({ where: { attempt: { examId: exam.id }, needsReview: true, reviewReason: REVIEW.LIMIT } })
+    ]);
+    // more: فيه لسه إجابات والدفعة دي اتحركت، فالصفحة تطلب اللي بعدها
+    return res.json({ graded: batch.length - ungraded, remaining, overLimit, more: remaining > 0 && stuck < batch.length });
+  } catch (err) {
+    console.error('Grade pending answers error:', err);
+    return res.status(500).json({ error: 'فشل تصحيح الإجابات. جرّب تاني.' });
+  }
+};
+
 exports.updateExamSchedule = async (req, res) => {
   try {
     const { id } = req.params;
@@ -997,7 +1019,8 @@ exports.getParentReport = async (req, res) => {
         tabSwitchCount: attempt.tabSwitchCount,
         submittedAt: attempt.submittedAt,
         isHonored,
-        wrongCount: attempt.answers.filter(ans => !ans.isCorrect).length,
+        wrongCount: attempt.answers.filter(ans => !ans.isCorrect && !ans.needsReview).length,
+        pendingReview: attempt.answers.filter(ans => ans.needsReview).length,
         answersHidden: !answers.visible,
         answersAt: answers.at,
         answers: !answers.visible ? [] : attempt.answers.map(ans => {
@@ -1017,6 +1040,7 @@ exports.getParentReport = async (req, res) => {
             studentAnswer: ans.answerGiven,
             correctAnswer: ans.question?.correctAnswer,
             isCorrect: ans.isCorrect,
+            needsReview: ans.needsReview,
             degreeEarned: ans.degreeEarned,
             explanation: ans.question?.explanation || ''
           };
@@ -1114,8 +1138,7 @@ exports.omrScanSubmit = async (req, res) => {
     }
 
     if (req.file) {
-      const fileBuffer = fs.readFileSync(req.file.path);
-      imageBase64 = fileBuffer.toString('base64');
+      imageBase64 = req.file.buffer.toString('base64');
       imageMimeType = req.file.mimetype || 'image/jpeg';
     }
 
@@ -1309,66 +1332,117 @@ exports.omrScanSubmit = async (req, res) => {
 
 exports.aiGradeEssay = async (req, res) => {
   try {
-    const {
-      questionText,
-      modelAnswer,
-      maxDegree = 5,
-      subject = 'عام',
-      studentName = '',
-      studentAnswer = ''
-    } = req.body;
-
-    let imageBase64 = req.body.imageBase64 || null;
-    let imageMimeType = req.body.imageMimeType || 'image/jpeg';
-
-    if (req.file) {
-      const fileBuffer = fs.readFileSync(req.file.path);
-      imageBase64 = fileBuffer.toString('base64');
-      imageMimeType = req.file.mimetype || 'image/jpeg';
+    if (!isAIConfigured()) {
+      return res.status(503).json({ error: 'التصحيح بالذكاء الاصطناعي مش متفعّل على الموقع. صحّح الإجابة بنفسك.' });
     }
+    const deadline = Date.now() + SUBMIT_GRADING_MS;
+    let essay;
+    let prepareRubric = async () => null;
 
-    if (!imageBase64 && (!studentAnswer || !studentAnswer.trim())) {
-      return res.status(400).json({ error: 'يرجى إدخال إجابة الطالب (نصياً أو صورة ورقة الإجابة) للتقييم' });
-    }
+    if (req.body.answerId) {
+      // إجابة من امتحان: السؤال والإجابة والصورة من عندنا، مش من الصفحة
+      const answer = await prisma.studentAnswer.findFirst({
+        where: { id: String(req.body.answerId), attempt: { exam: { teacherId: req.user.id } } },
+        include: { question: true, attempt: { include: { exam: true } } }
+      });
+      if (!answer) return res.status(404).json({ error: 'الإجابة دي مش موجودة' });
 
-    let grading;
-    if (imageBase64) {
-      // تنظيف بادئة data:image/...;base64, إن وُجدت
-      if (imageBase64.includes('base64,')) {
-        const parts = imageBase64.split('base64,');
-        imageBase64 = parts[1];
-        const match = parts[0].match(/data:(.*?);/);
-        if (match) imageMimeType = match[1];
+      const question = readQuestion(answer.question);
+      const subject = answer.attempt.exam.title;
+      if (question.type !== 'ESSAY') {
+        // المقالي ليه رصيد في كل باقة، لكن مراجعة «أكمل» مالهاش حد، فهي للمدفوعة بس
+        if (req.subscription.isFree) {
+          return res.status(403).json({ error: 'مراجعة «أكمل» بالذكاء الاصطناعي في الباقات المدفوعة. اختار باقتك من صفحة «الاشتراك».', planRequired: true });
+        }
+        const [graded] = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeShortAnswers([{
+          questionText: question.text, correctAnswer: question.key, studentAnswer: answer.answerGiven
+        }], { subject, deadline }));
+        if (graded.reviewReason === REVIEW.UNAVAILABLE) return sendGradingUnavailable(res);
+        const score = graded.isCorrect ? question.degree : 0;
+        return res.json({ success: true, grading: toGradingReport({
+          score, maxDegree: question.degree, needsReview: graded.needsReview, reviewReason: graded.reviewReason, transcription: answer.answerGiven,
+          points: [{ requirement: 'الإجابة', marks: question.degree, awarded: score, note: graded.note }]
+        }) });
       }
-
-      grading = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeEssayWithVision({
-        questionText,
-        modelAnswer,
-        maxDegree,
-        imageBase64,
-        imageMimeType,
-        subject,
-        studentName
-      }));
+      const figure = await readImage(question.figureUrl);
+      essay = {
+        questionText: question.text, modelAnswer: question.modelAnswer, studentText: answer.answerGiven,
+        image: await readImage(answer.answerImageUrl), figure, maxDegree: question.degree, subject
+      };
+      prepareRubric = () => ensureRubric(question, figure, { subject, deadline }).catch(() => null);
     } else {
-      grading = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeTextAnswer({
-        questionText,
-        modelAnswer,
-        studentAnswer: studentAnswer.trim(),
-        maxDegree,
-        subject,
-        studentName
-      }));
+      const { questionText, modelAnswer, subject = 'عام', studentAnswer = '' } = req.body;
+      const sheet = req.body.imageBase64 ? parseSheetImage(req.body.imageBase64, req.body.imageMimeType || 'image/jpeg') : null;
+      const image = req.file
+        ? { data: req.file.buffer, mimeType: req.file.mimetype || 'image/jpeg' }
+        : sheet && { data: Buffer.from(sheet.imageBase64, 'base64'), mimeType: sheet.imageMimeType };
+      if (!image && !String(studentAnswer || '').trim()) {
+        return res.status(400).json({ error: 'اكتب إجابة الطالب أو صوّر ورقته الأول' });
+      }
+      essay = { questionText, modelAnswer, subject, studentText: studentAnswer, image, maxDegree: Math.max(0.25, parseFloat(req.body.maxDegree) || 5) };
     }
 
-    return res.json({
-      success: true,
-      message: 'تم تصحيح الإجابة بالذكاء الاصطناعي بنجاح! 🎓',
-      grading
-    });
+    const [usageId] = await reserveEssays(req.user.id, 1);
+    if (!usageId) {
+      const { limit } = await getEssayQuota(req.user.id);
+      return res.status(403).json({
+        error: `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
+        essayLimitReached: true
+      });
+    }
+    const graded = await trackEssay(usageId, async () => gradeEssay({ ...essay, rubric: await prepareRubric(), deadline }));
+    if (graded.reviewReason === REVIEW.UNAVAILABLE) return sendGradingUnavailable(res);
+    if (graded.graded === false) {
+      return res.status(422).json({ error: 'الخط أو الصورة مش مقروءين كفاية، فمفيش درجة اتقترحت. صوّرها تاني في إضاءة أحسن.' });
+    }
+    return res.json({ success: true, grading: toGradingReport(graded) });
   } catch (err) {
     console.error('AI Essay Grading Error:', err);
-    return res.status(500).json({ error: 'تعذر تصحيح الإجابة بالذكاء الاصطناعي حالياً، يرجى المحاولة مرة أخرى.' });
+    return res.status(500).json({ error: 'فشل تصحيح الإجابة. جرّب تاني.' });
+  }
+};
+
+const sendGradingUnavailable = (res) => res.status(503).json({ error: 'التصحيح بالذكاء الاصطناعي مش متاح دلوقتي، ومفيش درجة اتحسبت. جرّب تاني بعد شوية.' });
+
+function toGradingReport(graded) {
+  const { score, maxDegree, points } = graded;
+  const percentage = maxDegree > 0 ? Math.round((score / maxDegree) * 100) : 0;
+  return {
+    score, maxDegree, percentage, points,
+    needsReview: graded.needsReview, reviewReason: graded.reviewReason,
+    verdict: score >= maxDegree ? 'إجابة كاملة' : score > 0 ? 'إجابة ناقصة' : 'الإجابة مش صح',
+    extractedText: graded.transcription || '',
+    strengths: points.filter(p => p.awarded >= p.marks).map(p => `${p.requirement} (${p.awarded} من ${p.marks})`),
+    missedPoints: points.filter(p => p.awarded < p.marks).map(p => `${p.requirement} (${p.awarded} من ${p.marks})${p.note ? `: ${p.note}` : ''}`),
+    note: essayNote(graded)
+  };
+}
+
+// مراجعة إجابات المدرس قبل النشر: مفتاح غلط بيظلم كل الطلبة مرة واحدة
+const MAX_KEY_QUESTIONS = 60;
+exports.aiCheckKey = async (req, res) => {
+  try {
+    if (!isAIConfigured()) {
+      return res.status(503).json({ error: 'مراجعة الإجابات مش متفعّلة على الموقع. راجعها بنفسك.' });
+    }
+    const questions = Array.isArray(req.body.questions) ? req.body.questions : [];
+    if (questions.length === 0) return res.status(400).json({ error: 'اكتب الأسئلة الأول' });
+    if (questions.length > MAX_KEY_QUESTIONS) return res.status(400).json({ error: `المراجعة لحد ${MAX_KEY_QUESTIONS} سؤال في المرة.` });
+
+    const prepared = await Promise.all(questions.map(async (q) => ({
+      type: ['MCQ', 'FILL_BLANK', 'ESSAY'].includes(q?.type) ? q.type : 'MCQ',
+      text: String(q?.text || ''), options: q?.options || null,
+      correctAnswer: String(q?.correctAnswer || ''), steps: String(q?.steps || ''),
+      // رسومات المدرس وهو بيكتب الامتحان بتيجي مع الطلب نفسه
+      figure: String(q?.imageUrl || '').startsWith('data:image/') ? await readImage(q.imageUrl) : null
+    })));
+    const issues = await trackAI({ kind: AI_KIND.EXTRACT, teacherId: req.user.id }, () => checkAnswerKey(prepared, {
+      subject: String(req.body.subject || ''), deadline: Date.now() + SUBMIT_GRADING_MS
+    }));
+    return res.json({ checked: prepared.length, issues });
+  } catch (err) {
+    console.error('Answer key check error:', err.message);
+    return res.status(503).json({ error: 'مقدرناش نراجع الإجابات دلوقتي. راجعها بنفسك أو جرّب تاني.' });
   }
 };
 
@@ -1385,8 +1459,7 @@ exports.aiExtractQuestions = async (req, res) => {
     let imageMimeType = req.body.imageMimeType || 'image/jpeg';
 
     if (req.file) {
-      const fileBuffer = fs.readFileSync(req.file.path);
-      imageBase64 = fileBuffer.toString('base64');
+      imageBase64 = req.file.buffer.toString('base64');
       imageMimeType = req.file.mimetype || 'image/jpeg';
     }
 
@@ -1428,7 +1501,7 @@ exports.updateStudentAnswerGrade = async (req, res) => {
       where: { id: attemptId },
       include: {
         exam: true,
-        answers: true
+        answers: { include: { question: { select: { degree: true } } } }
       }
     });
 
@@ -1445,7 +1518,11 @@ exports.updateStudentAnswerGrade = async (req, res) => {
       return res.status(404).json({ error: 'إجابة السؤال غير موجودة' });
     }
 
-    const newDegree = Math.max(0, parseFloat(degreeEarned) || 0);
+    const newDegree = Number(degreeEarned);
+    const maxDegree = targetAnswer.question.degree;
+    if (degreeEarned === null || degreeEarned === '' || !Number.isFinite(newDegree) || newDegree < 0 || newDegree > maxDegree) {
+      return res.status(400).json({ error: `الدرجة لازم تكون من 0 لـ ${maxDegree}` });
+    }
     const updatedIsCorrect = isCorrect !== undefined ? isCorrect : (newDegree > 0);
 
     const updatedAnswer = await prisma.studentAnswer.update({
@@ -1455,20 +1532,15 @@ exports.updateStudentAnswerGrade = async (req, res) => {
         isCorrect: updatedIsCorrect,
         teacherFeedback: teacherFeedback !== undefined ? teacherFeedback : targetAnswer.teacherFeedback,
         needsReview: false,
-        appealStatus: req.body.appealStatus || (targetAnswer.appealStatus === 'PENDING' ? 'APPROVED' : targetAnswer.appealStatus),
-        appealResolvedAt: new Date()
+        // الرد على طلب المراجعة بيتسجل لو الطالب طلب فعلاً
+        ...(targetAnswer.appealStatus === 'PENDING' && {
+          appealStatus: req.body.appealStatus === 'REJECTED' ? 'REJECTED' : 'APPROVED',
+          appealResolvedAt: new Date()
+        })
       }
     });
 
-    const allAnswers = await prisma.studentAnswer.findMany({
-      where: { attemptId }
-    });
-    const newTotalScore = Math.round(allAnswers.reduce((sum, a) => sum + (a.degreeEarned || 0), 0) * 10) / 10;
-
-    await prisma.examAttempt.update({
-      where: { id: attemptId },
-      data: { score: newTotalScore }
-    });
+    const newTotalScore = await refreshScore(attemptId);
 
     return res.json({
       success: true,
@@ -1514,6 +1586,7 @@ exports.distributeQuestionFullDegree = async (req, res) => {
       data: {
         degreeEarned: question.degree,
         isCorrect: true,
+        needsReview: false,
         teacherFeedback: 'تم احتساب درجة السؤال كاملة لجميع الطلاب بقرار من المعلم لمعالجة شذوذ السؤال الإحصائي.'
       }
     });
@@ -1521,15 +1594,11 @@ exports.distributeQuestionFullDegree = async (req, res) => {
     // تحديث المجموع الكلي لكافة محاولات الامتحان
     const attempts = await prisma.examAttempt.findMany({
       where: { examId: id },
-      include: { answers: true }
+      select: { id: true }
     });
 
     for (const att of attempts) {
-      const newScore = Math.round(att.answers.reduce((sum, a) => sum + (a.degreeEarned || 0), 0) * 10) / 10;
-      await prisma.examAttempt.update({
-        where: { id: att.id },
-        data: { score: newScore }
-      });
+      await refreshScore(att.id);
     }
 
     return res.json({

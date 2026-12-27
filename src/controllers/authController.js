@@ -2,24 +2,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
 const { JWT_SECRET } = require('../middlewares/auth');
-
-// دالة تنظيف وتوحيد أرقام الهواتف (تحويل الأرقام العربية، إزالة الرموز الاتجاهية، المسافات، والبادئات الدولية)
-function normalizePhone(input) {
-  if (input === null || input === undefined) return '';
-  const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
-  let str = String(input)
-    .replace(/[٠-٩]/g, d => arabicDigits.indexOf(d))
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F]/g, '')
-    .trim()
-    .replace(/[\s\-\(\)]/g, '');
-
-  if (str.startsWith('+20')) str = '0' + str.slice(3);
-  else if (str.startsWith('0020')) str = '0' + str.slice(4);
-  else if (str.startsWith('20') && str.length === 12) str = '0' + str.slice(2);
-  else if (str.length === 10 && str.startsWith('1')) str = '0' + str;
-
-  return str;
-}
+const { normalizePhone } = require('../utils/phone');
 
 // ==================== 1. المعلم والسنتر ====================
 exports.teacherRegister = async (req, res) => {
