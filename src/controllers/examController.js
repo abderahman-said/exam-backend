@@ -363,7 +363,8 @@ exports.getExamDetails = async (req, res) => {
       let wrongAnswers = 0;
       attempts.forEach(att => {
         const ans = att.answers.find(a => a.questionId === q.id);
-        if (ans) {
+        // اللي لسه مستنية قرار مش غلط ولا صح
+        if (ans && !ans.needsReview) {
           totalAnswers++;
           if (!ans.isCorrect) wrongAnswers++;
         }
@@ -374,6 +375,7 @@ exports.getExamDetails = async (req, res) => {
         correctAnswer: q.correctAnswer,
         degree: q.degree,
         wrongCount: wrongAnswers,
+        gradedCount: totalAnswers,
         wrongRate: totalAnswers > 0 ? Math.round((wrongAnswers / totalAnswers) * 100) : 0
       };
     }).sort((a, b) => b.wrongRate - a.wrongRate);
@@ -383,7 +385,7 @@ exports.getExamDetails = async (req, res) => {
 
     // 1. رصد الشذوذ الإحصائي للأسئلة (Exam Anomaly Detection)
     const examAnomalies = questionStats
-      .filter(q => q.wrongRate >= 70 && totalAttempts >= 3)
+      .filter(q => q.wrongRate >= 70 && q.gradedCount >= 3)
       .map(q => ({
         questionId: q.id,
         questionIndex: q.index,
