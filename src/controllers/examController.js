@@ -15,6 +15,7 @@ const { getSubscriptionState, countPapersThisMonth, pickByName, firstNamesDiffer
 const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questionsForModel, buildExamModels } = require('../utils/examModels');
 const { gradeEssayWithVision, gradeTextAnswer, extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
 const { AI_KIND, trackAI } = require('../utils/aiUsage');
+const { toStudentQuestion } = require('../utils/studentQuestion');
 const { getPlatformConfig } = require('../utils/platformConfig');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
@@ -68,6 +69,39 @@ function getPhoneVariants(phone) {
     variants.add('0020' + standard.substring(1));
   }
   return [...variants].filter(Boolean);
+}
+
+// الامتحان مرة واحدة للطالب: بعد التسليم بيشوف الإجابات الصح في التقرير،
+// فلو دخل أو سلّم تاني هيبقى حلّ وهو عارفها.
+// بنطابق الاسم كمان لأن الإخوة مشتركين في رقم ولي الأمر
+const ALREADY_SUBMITTED = 'سلّمت الامتحان ده قبل كده، ونتيجتك محفوظة. لو محتاج تعيده كلّم مدرسك.';
+
+async function hasFinishedExam(exam, student) {
+  const phones = [...new Set([student.phone, student.studentPhone, student.parentPhone].flatMap(getPhoneVariants))];
+  const finished = await prisma.examAttempt.findMany({
+    where: {
+      examId: exam.id,
+      isCompleted: true,
+      OR: [
+        { studentId: student.id },
+        // نفس الطالب مسجل في مجموعة تانية عند نفس المدرس
+        {
+          student: {
+            group: { teacherId: exam.teacherId },
+            OR: [
+              { phone: { in: phones } },
+              { studentPhone: { in: phones } },
+              { parentPhone: { in: phones } }
+            ]
+          }
+        },
+        // ورقة اتصححت بالكاميرا، أو طالب اتمسح واتضاف تاني
+        { studentId: null, parentPhone: { in: phones } }
+      ]
+    },
+    select: { studentName: true }
+  });
+  return finished.some(a => !firstNamesDiffer(a.studentName, student.name));
 }
 
 // ترتيب أكواد الامتحان بحيث يكون الكود العام أولاً (الواجهة تعرض accessCodes[0] للمدرس)
@@ -402,7 +436,7 @@ exports.studentJoinExam = async (req, res) => {
                 questionIndex: true,
                 degree: true,
                 text: true
-                // لا نرسل correctAnswer للطالب لحماية الامتحان من فحص الشبكة / DevTools!
+                // correctAnswer مايتبعتش، و text بيتنضف من نموذج الحل في toStudentQuestion
               },
               orderBy: { questionIndex: 'asc' }
             }
@@ -504,6 +538,10 @@ exports.studentJoinExam = async (req, res) => {
       });
     }
 
+    if (await hasFinishedExam(exam, studentRecord)) {
+      return res.status(403).json({ error: ALREADY_SUBMITTED, alreadySubmitted: true });
+    }
+
     // إنشاء محاولة جديدة للطالب وربطها بمعرف الطالب
     const attempt = await prisma.examAttempt.create({
       data: {
@@ -534,7 +572,7 @@ exports.studentJoinExam = async (req, res) => {
         pdfUrl: exam.pdfUrl,
         durationMins: exam.durationMins,
         totalDegree: exam.totalDegree,
-        questions: exam.questions
+        questions: exam.questions.map(toStudentQuestion)
       },
       studentName: finalStudentName
     });
@@ -594,6 +632,7 @@ exports.submitExam = async (req, res) => {
     const attempt = await prisma.examAttempt.findUnique({
       where: { id: attemptId },
       include: {
+        student: true,
         exam: {
           include: {
             questions: true
@@ -608,6 +647,11 @@ exports.submitExam = async (req, res) => {
 
     if (attempt.isCompleted) {
       return res.status(400).json({ error: 'تم تسليم هذا الامتحان مسبقاً' });
+    }
+
+    // فتح الامتحان مرتين وسلّم واحدة: التانية ماتتقبلش
+    if (attempt.student && await hasFinishedExam(attempt.exam, attempt.student)) {
+      return res.status(403).json({ error: ALREADY_SUBMITTED, alreadySubmitted: true });
     }
 
     const questionsMap = new Map();
