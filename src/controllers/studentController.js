@@ -262,7 +262,9 @@ exports.getStudentDashboard = async (req, res) => {
       });
     }
 
-    const availableExams = Array.from(availableExamsMap.values());
+    // دخله ولسه ماسلّمش: يكمّل نفس المحاولة
+    const started = new Set(allAttempts.filter(a => !a.isCompleted).map(a => a.examId));
+    const availableExams = Array.from(availableExamsMap.values()).map(ex => ({ ...ex, inProgress: started.has(ex.id) }));
 
     // امتحانات قديمة فقدت كودها العام (اتربط باسم أول طالب قبل الإصلاح): ننشئ لها كوداً عاماً جديداً
     await Promise.all(availableExams.map(async (ex) => {

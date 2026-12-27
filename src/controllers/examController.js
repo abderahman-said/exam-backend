@@ -33,6 +33,7 @@ const {
   isSubmissionClosed,
   answersVisibility,
   minutesAllowed,
+  secondsLeft,
   parseDeadline,
   formatDateTime
 } = require('../utils/examSchedule');
@@ -317,7 +318,7 @@ exports.getTeacherExams = async (req, res) => {
         },
         accessCodes: true,
         _count: {
-          select: { questions: true, attempts: true, accessCodes: true }
+          select: { questions: true, attempts: { where: { isCompleted: true } }, accessCodes: true }
         }
       },
       orderBy: { createdAt: 'desc' }
@@ -330,6 +331,40 @@ exports.getTeacherExams = async (req, res) => {
     return res.json({ exams: examsWithCode });
   } catch (err) {
     return res.status(500).json({ error: 'فشل جلب قائمة الامتحانات' });
+  }
+};
+
+/** طلبة دخلوا ولسه ماسلّموش: آخر محاولة لكل طالب، من غير اللي سلّم في محاولة تانية */
+function unfinishedAttempts(attempts, exam) {
+  const keyOf = (a) => a.studentId || a.studentName.trim();
+  const seen = new Set(attempts.filter(a => a.isCompleted).flatMap(a => [a.studentId, a.studentName.trim()]).filter(Boolean));
+  return attempts
+    .filter(a => !a.isCompleted)
+    .sort((a, b) => new Date(b.startedAt) - new Date(a.startedAt))
+    .filter(a => {
+      if (seen.has(keyOf(a)) || seen.has(a.studentName.trim())) return false;
+      seen.add(keyOf(a));
+      return true;
+    })
+    .map(a => ({ attemptId: a.id, studentName: a.studentName, startedAt: a.startedAt, secondsLeft: secondsLeft(a, exam) }));
+}
+
+// المدرس بيدّي الطالب وقته من الأول: وقته خلص قبل ما يسلّم (النت أو الموبايل فصل). إجاباته المحفوظة على جهازه بتفضل
+exports.reopenAttempt = async (req, res) => {
+  try {
+    const exam = await prisma.exam.findFirst({ where: { id: req.params.id, teacherId: req.user.id } });
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    if (isEntryClosed(exam)) return res.status(400).json({ error: 'موعد الامتحان خلص. مدّ آخر موعد للتسليم الأول.' });
+
+    const { count } = await prisma.examAttempt.updateMany({
+      where: { id: req.params.attemptId, examId: exam.id, isCompleted: false },
+      data: { startedAt: new Date(), tabSwitchCount: 0 }
+    });
+    if (count === 0) return res.status(404).json({ error: 'الطالب ده سلّم خلاص. حدّث الصفحة.' });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Reopen attempt error:', err);
+    return res.status(500).json({ error: 'الوقت ماتجددش. جرّب تاني.' });
   }
 };
 
@@ -360,8 +395,11 @@ exports.getExamDetails = async (req, res) => {
     }
 
     // الرقم اللي الطالب كتبه وقت الدخول ممكن يكون رقمه هو، فالمسجل عند المدرس أولى
-    const attempts = (exam.attempts || []).map(({ student, ...att }) => ({ ...att, parentPhone: student?.parentPhone || att.parentPhone }));
+    const allAttempts = (exam.attempts || []).map(({ student, ...att }) => ({ ...att, parentPhone: student?.parentPhone || att.parentPhone }));
+    // اللي دخل وماسلّمش مش صفر: مابيتحسبش في النتايج، وبيظهر للمدرس لوحده
+    const attempts = allAttempts.filter(a => a.isCompleted);
     exam.attempts = attempts;
+    const unfinished = unfinishedAttempts(allAttempts, exam);
     const totalAttempts = attempts.length;
     let avgScore = 0;
     let maxScore = 0;
@@ -459,6 +497,7 @@ exports.getExamDetails = async (req, res) => {
       models,
       sheetPageSize: SHEET_PAGE_SIZE,
       answerSheet: answerSheetOf(exam.id, exam.questions.length),
+      unfinished,
       triageQueue,
       ungradedCount: waitingFor(REVIEW.UNAVAILABLE) + (canGradeOverLimit ? overLimitCount : 0),
       essaysOverLimit: canGradeOverLimit ? null : essayQuota && { count: overLimitCount, limit: essayQuota.limit, isFree: essayQuota.isFree, isTrial: essayQuota.isTrial },
@@ -482,6 +521,7 @@ exports.getExamDetails = async (req, res) => {
 };
 
 // دخول الطالب للامتحان عبر الكود
+const ENTRY_CLOSED = 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان';
 exports.studentJoinExam = async (req, res) => {
   try {
     const { code, studentName, parentPhone } = req.body;
@@ -521,8 +561,8 @@ exports.studentJoinExam = async (req, res) => {
     if (exam.startsAt && now < new Date(exam.startsAt)) {
       return res.status(400).json({ error: `الامتحان لم يبدأ بعد، موعد البدء: ${formatDateTime(exam.startsAt)}` });
     }
-    if (isEntryClosed(exam, now)) {
-      return res.status(400).json({ error: 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان' });
+    if (isSubmissionClosed(exam, now)) {
+      return res.status(400).json({ error: ENTRY_CLOSED });
     }
 
     // اللي اشتراكه خلص وطلابه أكتر من الباقة المجانية امتحاناته بتقف لحد ما يجدد
@@ -607,17 +647,28 @@ exports.studentJoinExam = async (req, res) => {
       return res.status(403).json({ error: ALREADY_SUBMITTED, alreadySubmitted: true });
     }
 
-    // إنشاء محاولة جديدة للطالب وربطها بمعرف الطالب
-    const attempt = await prisma.examAttempt.create({
-      data: {
-        examId: exam.id,
-        studentId,
-        studentName: finalStudentName,
-        parentPhone: finalParentPhone,
-        totalDegree: exam.totalDegree,
-        startedAt: new Date()
-      }
+    // الطالب عمل refresh أو النت قطع: بيرجع لنفس محاولته ووقتها بيكمّل. القفل علشان ضغطتين ورا بعض مايعملوش محاولتين
+    const { attempt, resumed } = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`attempt:${exam.id}:${studentId}`}, 0))`;
+      const open = await tx.examAttempt.findFirst({
+        where: { examId: exam.id, studentId, isCompleted: false },
+        orderBy: { startedAt: 'desc' }
+      });
+      if (open) return { attempt: open, resumed: true };
+      if (isEntryClosed(exam, now)) return { attempt: null };
+      const created = await tx.examAttempt.create({
+        data: {
+          examId: exam.id,
+          studentId,
+          studentName: finalStudentName,
+          parentPhone: finalParentPhone,
+          totalDegree: exam.totalDegree,
+          startedAt: new Date()
+        }
+      });
+      return { attempt: created, resumed: false };
     });
+    if (!attempt) return res.status(400).json({ error: ENTRY_CLOSED });
 
     // تسجيل استخدام الكود الشخصي فقط. الكود العام لا يُحرق ولا يُربط باسم أول طالب،
     // وإلا سيُمنع باقي طلاب المجموعة من الدخول به
@@ -630,6 +681,10 @@ exports.studentJoinExam = async (req, res) => {
 
     return res.json({
       attemptId: attempt.id,
+      resumed,
+      // اللي دخل في آخر لحظة بياخد دقيقة، زي minutesAllowed
+      secondsLeft: resumed ? secondsLeft(attempt, exam) : Math.max(60, secondsLeft(attempt, exam)),
+      tabSwitchCount: attempt.tabSwitchCount,
       exam: {
         id: exam.id,
         title: exam.title,
@@ -1006,6 +1061,7 @@ exports.exportToExcel = async (req, res) => {
       where: { id, teacherId: req.user.id },
       include: {
         attempts: {
+          where: { isCompleted: true },
           orderBy: { score: 'desc' }
         }
       }
@@ -1871,7 +1927,7 @@ exports.duplicateExam = async (req, res) => {
       include: {
         groups: { include: { group: true } },
         accessCodes: true,
-        _count: { select: { questions: true, attempts: true } }
+        _count: { select: { questions: true, attempts: { where: { isCompleted: true } } } }
       }
     });
 

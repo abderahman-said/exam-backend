@@ -36,6 +36,13 @@ function minutesAllowed(exam, now = new Date()) {
   return Math.max(1, Math.min(exam.durationMins, left));
 }
 
+// الباقي من وقت محاولة بدأت، بالثواني. الوقت بيتحسب من أول دخول، حتى لو الصفحة اتقفلت واتفتحت تاني
+function secondsLeft(attempt, exam, now = new Date()) {
+  const ends = new Date(attempt.startedAt).getTime() + exam.durationMins * 60 * 1000;
+  const end = exam.endsAt ? Math.min(ends, new Date(exam.endsAt).getTime()) : ends;
+  return Math.max(0, Math.floor((end - now) / 1000));
+}
+
 // null = من غير موعد. بيرمي خطأ برسالة للمدرس لو الموعد غلط
 function parseDeadline(value, now = new Date()) {
   if (!value) return null;
@@ -56,6 +63,7 @@ module.exports = {
   isSubmissionClosed,
   answersVisibility,
   minutesAllowed,
+  secondsLeft,
   parseDeadline,
   formatDateTime
 };
