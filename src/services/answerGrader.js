@@ -60,25 +60,32 @@ const RUBRIC_SCHEMA = resultsOf({
 
 /**
  * كذا سؤال في طلب واحد، علشان الحصة اليومية بالطلب مش بالكلام.
- * ask(items) بترجّع { answer, model }، وread(result, item, model) بتقرا نتيجة كل سؤال.
- * لو الرد على المجموعة ناقص، كل سؤال بيتسأل لوحده علشان سؤال واحد مايوقّفش الباقي. null: ماتقراش
+ * ask(items, options) بترجّع { answer, model }، وread(result, item, model) بتقرا نتيجة كل سؤال، وisComplete بتتأكد إنها كاملة.
+ * لو الرد على المجموعة ناقص، بناخد الكامل منه، والباقي كل سؤال بيتسأل لوحده على طول. null: ماتقراش
  */
-async function askTogether(items, ask, read) {
-  try {
-    const { answer, model } = await ask(items);
-    const byId = new Map(answer.results.map(r => [r.id, r]));
-    return items.map((item, i) => read(byId.get(i + 1), item, model));
-  } catch (err) {
-    if (!err.badReply || items.length < 2) throw err;
-    const alone = await Promise.allSettled(items.map(item => askTogether([item], ask, read)));
-    return alone.map(r => (r.status === 'fulfilled' ? r.value[0] : null));
+async function askTogether(items, ask, read, isComplete) {
+  const completeIn = (answer) => items.map((item, i) => {
+    const found = list(answer.results).filter(r => r.id === i + 1);
+    return found.length === 1 && isComplete(found[0], item) ? found[0] : null;
+  });
+  if (items.length === 1) {
+    const { answer, model } = await ask(items, { check: a => completeIn(a)[0] !== null });
+    return [read(completeIn(answer)[0], items[0], model)];
   }
-}
 
-const answersEach = (items, isComplete) => (answer) => items.every((item, i) => {
-  const found = list(answer.results).filter(r => r.id === i + 1);
-  return found.length === 1 && isComplete(found[0], item);
-});
+  let results = items.map(() => null);
+  try {
+    const { answer, model } = await ask(items, { check: a => completeIn(a).some(Boolean), stopOnBadReply: true });
+    results = completeIn(answer).map((r, i) => r && read(r, items[i], model));
+  } catch (err) {
+    if (!err.badReply) throw err;
+  }
+  const missing = items.filter((_, i) => !results[i]);
+  if (missing.length > 0) console.warn(`Group reply incomplete, asking alone: ${missing.length} of ${items.length}`);
+  const alone = await Promise.allSettled(missing.map(item => askTogether([item], ask, read, isComplete)));
+  alone.forEach((r, i) => { if (r.status === 'fulfilled') results[items.indexOf(missing[i])] = r.value[0]; });
+  return results;
+}
 
 const isRubric = (rubric, maxDegree) => list(rubric?.points).length > 0
   && rubric.points.every(p => p.requirement && p.marks > 0)
@@ -102,15 +109,14 @@ function toRubric(answer, maxDegree) {
 }
 
 /** items: [{ questionText, modelAnswer, figure, maxDegree }]. توزيع لكل سؤال بنفس الترتيب، أو null */
-const buildRubrics = (items, { subject, deadline } = {}) => askTogether(items, (group) => askGemini({
+const buildRubrics = (items, { subject, deadline } = {}) => askTogether(items, (group, options) => askGemini({
   system: RUBRIC_SYSTEM,
   parts: [
     ...group.flatMap((q, i) => (q.figure ? [textPart(`رسمة سؤال ${i + 1}:`), imagePart(q.figure)] : [])),
     data({ subject, items: group.map((q, i) => ({ id: i + 1, question: q.questionText, modelAnswer: q.modelAnswer || '', maxDegree: q.maxDegree })) })
   ],
-  schema: RUBRIC_SCHEMA, models: SECOND_LOOK, deadline,
-  check: answersEach(group, r => list(r.points).some(p => p.requirement && Number(p.marks) > 0))
-}), (result, item) => toRubric(result, item.maxDegree));
+  schema: RUBRIC_SCHEMA, models: SECOND_LOOK, deadline, ...options
+}), (result, item) => toRubric(result, item.maxDegree), r => list(r.points).some(p => p.requirement && Number(p.marks) > 0));
 
 /* ============ المقالي ============ */
 
@@ -121,7 +127,8 @@ items فيها إجابات طالب واحد. صحّح كل سؤال لوحده
 2. قارن بالمعنى مش بالألفاظ: مرادفات، وعامية، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة. لو الطالب كتب معلومة صح علمياً وبتجاوب السؤال بس مش في الإجابة النموذجية، احسبها وخلّي confidence = MEDIUM.
 3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة، والمصطلحات القريبة في الكتابة (ميتوزي وميوزي، كبريتات وكبريتيد). لو المعنى معكوس العنصر NONE. كلام عام من غير المعلومة المطلوبة مش إجابة.
 4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس. لو كتب الناتج الصح من غير خطوات، ياخد درجة الناتج بس. ولو الناتج طلع صح بالصدفة من قانون غلط، درجة الناتج NONE.
-5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. وفي «واحد من:» البديل الواحد يتحسب مرة واحدة.
+5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. حتى لو كذا عنصر في rubric مكتوبين زي بعض، رد على كل واحد منهم بالـ id بتاعه.
+   العنصر اللي أوله «واحد من:»: اكتب في matched البديل اللي كلام الطالب معناه، منسوخ من العنصر نفسه. لو جملتين معناهم نفس البديل بكلام مختلف («الشمس» و«أشعة الشمس»)، دي إجابة واحدة: التانية NONE. أي عنصر تاني، سيب matched فاضية.
 6. status: FULL العنصر كامل وصح، PARTIAL جزء منه صح (نص درجة العنصر في العادي)، NONE مش موجود أو غلط. awarded درجة العنصر.
 7. evidence: الجملة اللي اعتمدت عليها منسوخة بالحرف من كلام الطالب. لو NONE سيبها فاضية.
 8. note: لو العنصر مش كامل، اكتب للطالب الغلط أو الناقص في جملة قصيرة بالعامية المصرية.
@@ -136,10 +143,10 @@ const ESSAY_SCHEMA = resultsOf({
     items: {
       type: 'object',
       properties: {
-        id: { type: 'integer' }, evidence: { type: 'string' }, note: { type: 'string' },
+        id: { type: 'integer' }, evidence: { type: 'string' }, matched: { type: 'string' }, note: { type: 'string' },
         status: { type: 'string', enum: ['FULL', 'PARTIAL', 'NONE'] }, awarded: { type: 'number' }
       },
-      required: ['id', 'evidence', 'note', 'status', 'awarded']
+      required: ['id', 'evidence', 'matched', 'note', 'status', 'awarded']
     }
   },
   confidence: CONFIDENCE
@@ -151,19 +158,31 @@ const plain = (text) => compact(normalize(text)).replace(/[^\p{L}\p{N}]/gu, '');
 const sameAsModel = (studentText, modelAnswer) => Boolean(modelAnswer) && plain(studentText).length > 3
   && compact(normalize(studentText)) === compact(normalize(modelAnswer));
 
+// «اذكر سببين»: كل عنصر فيه كل البدايل المقبولة
+const isChoice = (point) => /^\s*واحد[ةه]? من/.test(point.requirement);
+
 // الدرجة بنجمعها إحنا من العناصر، مش رقم الموديل كتبه
 function readEssayMarks(result, { rubric, typed, image }, model) {
   const transcription = image ? String(result.transcription || '') : '';
   const source = plain(`${typed} ${transcription}`);
   let evidenceFound = true;
+  const alreadyCounted = new Set();
   const points = rubric.points.map((point, i) => {
     const mark = result.points.find(p => p.id === i + 1);
     const partial = Math.min(point.marks, Math.max(0, Number(mark.awarded) || 0));
-    const awarded = mark.status === 'FULL' ? point.marks : mark.status === 'NONE' ? 0 : partial;
+    let awarded = mark.status === 'FULL' ? point.marks : mark.status === 'NONE' ? 0 : partial;
+    let note = String(mark.note || '').trim();
+    // نفس السبب مكتوب بطريقتين: بيتحسب مرة واحدة
+    const matched = isChoice(point) && awarded > 0 ? plain(mark.matched) : '';
+    if (matched && alreadyCounted.has(matched)) {
+      awarded = 0;
+      note = 'دي نفس النقطة اللي قبلها بكلام تاني';
+    }
+    if (matched) alreadyCounted.add(matched);
     // ادّى درجة على كلام الطالب ماكتبوش
     const evidence = plain(mark.evidence);
     if (awarded > 0 && (!evidence || !source.includes(evidence))) evidenceFound = false;
-    return { requirement: point.requirement, marks: point.marks, awarded, note: String(mark.note || '').trim(), evidence: String(mark.evidence || '') };
+    return { requirement: point.requirement, marks: point.marks, awarded, note, evidence: String(mark.evidence || '') };
   });
   return {
     points,
@@ -184,12 +203,14 @@ const sameMarks = (first, second, maxDegree) => close(first.score, second.score,
 
 const numbersIn = (text) => (normalize(text).match(/\d+(?:\.\d+)?/g) || []).map(Number);
 
-/** درجة كاملة شكلها مش مظبوط: عكس المطلوب، أو من غير الرقم المطلوب، أو نفس الجملة خدت درجتين. بتتراجع مرة تانية */
+/** درجة كاملة شكلها مش مظبوط: عكس المطلوب، أو من غير الرقم المطلوب، أو نفس الجملة خدت درجتين،
+ * أو كذا بديل في «اذكر» وممكن يكونوا نفس الحاجة. بتتراجع مرة تانية */
 function looksOff(marks, { typed }) {
   const written = `${typed} ${marks.transcription}`;
   const numbers = numbersIn(written);
   const proofs = marks.points.map(p => plain(p.evidence)).filter(Boolean);
-  return new Set(proofs).size < proofs.length || marks.points.some(p => {
+  const choices = marks.points.filter(p => p.awarded > 0 && isChoice(p)).length;
+  return choices > 1 || new Set(proofs).size < proofs.length || marks.points.some(p => {
     if (!p.awarded) return false;
     const wanted = numbersIn(p.requirement);
     return hasOppositeWord(p.requirement, p.evidence)
@@ -209,7 +230,7 @@ const failed = (maxDegree, reviewReason, transcription = '') => ({
   score: 0, maxDegree, needsReview: true, reviewReason, points: [], transcription, graded: false
 });
 
-const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items, (group) => askGemini({
+const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items, (group, options) => askGemini({
   system: ESSAY_SYSTEM,
   parts: [
     ...group.flatMap((e, i) => [
@@ -225,9 +246,8 @@ const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items
       }))
     })
   ],
-  schema: ESSAY_SCHEMA, models, deadline,
-  check: answersEach(group, (r, e) => e.rubric.points.every((_, k) => list(r.points).filter(p => p.id === k + 1).length === 1))
-}), readEssayMarks);
+  schema: ESSAY_SCHEMA, models, deadline, ...options
+}), readEssayMarks, (r, e) => e.rubric.points.every((_, k) => list(r.points).filter(p => p.id === k + 1).length === 1));
 
 // درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية. الصورة بتتقري مرتين دايماً: غلطة في قراية رقم بتغيّر الدرجة
 const isCertain = (marks, item) => !item.image && marks.confidence === 'HIGH' && marks.evidenceFound
