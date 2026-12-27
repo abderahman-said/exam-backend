@@ -1,5 +1,6 @@
 const prisma = require('../prisma');
 const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
+const { isEntryClosed, answersVisibility } = require('../utils/examSchedule');
 const { 
   generateAIExplanation, 
   gradeEssayWithVision, 
@@ -252,6 +253,8 @@ exports.getStudentDashboard = async (req, res) => {
             type: true,
             totalDegree: true,
             teacherId: true,
+            endsAt: true,
+            showAnswers: true,
             teacher: { select: { name: true, centerName: true } },
             groups: { include: { group: { select: { subject: true, name: true } } } }
           }
@@ -282,11 +285,12 @@ exports.getStudentDashboard = async (req, res) => {
 
         if (Array.isArray(ms.group.exams)) {
           ms.group.exams.forEach(ge => {
-            if (ge.exam && !completedExamIds.has(ge.exam.id) && !availableExamsMap.has(ge.exam.id)) {
+            if (ge.exam && !isEntryClosed(ge.exam) && !completedExamIds.has(ge.exam.id) && !availableExamsMap.has(ge.exam.id)) {
               availableExamsMap.set(ge.exam.id, {
                 id: ge.exam.id,
                 title: ge.exam.title,
                 durationMins: ge.exam.durationMins,
+                endsAt: ge.exam.endsAt,
                 totalDegree: ge.exam.totalDegree,
                 type: ge.exam.type,
                 questionsCount: ge.exam._count?.questions || 0,
@@ -322,11 +326,12 @@ exports.getStudentDashboard = async (req, res) => {
       });
 
       allTeacherExams.forEach(ex => {
-        if (!completedExamIds.has(ex.id) && !availableExamsMap.has(ex.id)) {
+        if (!isEntryClosed(ex) && !completedExamIds.has(ex.id) && !availableExamsMap.has(ex.id)) {
           availableExamsMap.set(ex.id, {
             id: ex.id,
             title: ex.title,
             durationMins: ex.durationMins,
+            endsAt: ex.endsAt,
             totalDegree: ex.totalDegree,
             type: ex.type,
             questionsCount: ex._count?.questions || 0,
@@ -376,6 +381,7 @@ exports.getStudentDashboard = async (req, res) => {
       .filter(a => a.isCompleted)
       .map(a => {
         const percentage = a.totalDegree > 0 ? Math.round((a.score / a.totalDegree) * 100) : 0;
+        const answers = answersVisibility(a.exam || {});
         return {
           attemptId: a.id,
           examId: a.examId,
@@ -387,6 +393,8 @@ exports.getStudentDashboard = async (req, res) => {
           percentage,
           tabSwitchCount: a.tabSwitchCount,
           submittedAt: a.submittedAt,
+          answersHidden: !answers.visible,
+          answersAt: answers.at,
           isHonorRoll: percentage >= 85 // مؤهل لشهادة تقدير
         };
       });
@@ -394,7 +402,8 @@ exports.getStudentDashboard = async (req, res) => {
     // بنك أخطائي الشخصي (My Error Bank) - ديناميكي لجميع المواد
     const errorBank = [];
     allAttempts.forEach(attempt => {
-      if (Array.isArray(attempt.answers)) {
+      // إجابات لسه ميعاد ظهورها ماجاش ماتدخلش بنك الأخطاء
+      if (Array.isArray(attempt.answers) && answersVisibility(attempt.exam || {}).visible) {
         const attemptSubject = detectSubject(attempt.exam, attempt.exam?.teacherId);
         attempt.answers.forEach(ans => {
           if (!ans.isCorrect && ans.question) {
