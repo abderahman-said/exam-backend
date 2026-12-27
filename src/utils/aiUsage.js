@@ -23,21 +23,26 @@ async function trackAI({ kind, teacherId = null, studentId = null }, fn) {
   }
 }
 
-// إجابة مقالي محجوزة من رصيد المعلم. لو ماطلعتش بدرجة (الخدمة واقفة أو الصورة مش مقروءة)
-// بترجع لرصيده، وتكلفتها بتفضل متسجلة
-async function trackEssay(usageId, fn) {
+// إجابات مقالي محجوزة من رصيد المعلم واتصحّحت في نفس الطلب: fn بترجّع نتيجة لكل حجز بنفس الترتيب.
+// اللي ماطلعتش بدرجة (الخدمة واقفة أو الصورة مش مقروءة) بترجع لرصيده، وتكلفتها بتفضل متسجلة
+async function trackEssays(usageIds, fn) {
   const usage = { calls: 0, inputTokens: 0, outputTokens: 0, model: null };
-  let graded = false;
+  let results = [];
   try {
-    const result = await storage.run(usage, fn);
-    graded = result.graded !== false;
-    return result;
+    results = await storage.run(usage, fn);
+    return results;
   } finally {
-    const { calls, ...tokens } = usage;
-    const where = { id: usageId };
-    await (calls === 0
-      ? prisma.aiUsage.deleteMany({ where })
-      : prisma.aiUsage.updateMany({ where, data: { ...tokens, kind: graded ? AI_KIND.ESSAY : AI_KIND.GRADE } })
+    // التكلفة بتتقسم على الإجابات، والباقي من القسمة على أول واحدة
+    const share = (total, i) => Math.floor(total / usageIds.length) + (i === 0 ? total % usageIds.length : 0);
+    await (usage.calls === 0
+      ? prisma.aiUsage.deleteMany({ where: { id: { in: usageIds } } })
+      : prisma.$transaction(usageIds.map((id, i) => prisma.aiUsage.updateMany({
+        where: { id },
+        data: {
+          model: usage.model, inputTokens: share(usage.inputTokens, i), outputTokens: share(usage.outputTokens, i),
+          kind: results[i] && results[i].graded !== false ? AI_KIND.ESSAY : AI_KIND.GRADE
+        }
+      })))
     ).catch(err => console.error('Essay usage log failed:', err.message));
   }
 }
@@ -75,4 +80,4 @@ async function remainingStudentAI(studentId, limit) {
   }
 }
 
-module.exports = { AI_KIND, trackAI, trackEssay, recordTokens, recordGemini, costEGP, remainingStudentAI };
+module.exports = { AI_KIND, trackAI, trackEssays, recordTokens, recordGemini, costEGP, remainingStudentAI };

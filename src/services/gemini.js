@@ -1,17 +1,20 @@
 const { recordGemini } = require('../utils/aiUsage');
 
 const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
-// المراجعة التانية بموديل مختلف وأقوى، علشان مايكررش نفس الغلطة
-const FIRST_LOOK = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-flash-latest'];
-const SECOND_LOOK = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-flash-latest'];
+// كل موديل ليه حصة لوحده. موديلات lite حصتها المجانية أكبر بكتير، فالتصحيح الأول عليها،
+// والأقوى حصته قليلة فبنسيبه للمراجعة التانية: موديل مختلف علشان مايكررش نفس الغلطة
+const FIRST_LOOK = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'];
+const SECOND_LOOK = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
 const CALL_TIMEOUT_MS = 60 * 1000;
 // لو الموديل ماردّش في الوقت ده، بنسأل اللي بعده جنبه وناخد أول رد كامل
-const SLOW_AFTER_MS = 15 * 1000;
+const SLOW_AFTER_MS = 20 * 1000;
 // الموديل اللي اتأخر أو وقع بيرجع لآخر الصف شوية، علشان كل إجابة ماتستناهوش من الأول
 const REST_MS = 10 * 60 * 1000;
+// مانستناش حصة هترجع وفاضل أقل من كده على آخر الوقت
+const MIN_CALL_MS = 15 * 1000;
 const restingUntil = new Map();
 
-const rest = (model) => restingUntil.set(model, Date.now() + REST_MS);
+const rest = (model, ms = REST_MS) => restingUntil.set(model, Date.now() + ms);
 const isResting = (model) => (restingUntil.get(model) || 0) > Date.now();
 
 const isConfigured = () => Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -20,6 +23,16 @@ const textPart = (text) => ({ text });
 const imagePart = ({ data, mimeType }) => ({
   inlineData: { mimeType, data: Buffer.isBuffer(data) ? data.toString('base64') : Buffer.from(data).toString('base64') }
 });
+
+// عدّينا حصة الدقيقة: جوجل بتقول نستنى كام ثانية. حصة اليوم مالهاش انتظار ينفع
+function quotaWaitMs(body) {
+  if (/PerDay/i.test(body)) return null;
+  const seconds = /"retryDelay":\s*"([\d.]+)s"/.exec(body)?.[1];
+  return seconds === undefined ? null : Math.max(2000, Math.ceil(Number(seconds) * 1000) + 500);
+}
+
+// الموديل رد بس الرد ناقص أو مش مفهوم. غير إن الخدمة تكون واقفة أو الحصة خلصت
+const badReply = (message) => Object.assign(new Error(message), { badReply: true });
 
 async function callModel(model, { system, parts, schema, thinkingLevel, check }, signal) {
   const res = await fetch(`${BASE_URL}/${model}:generateContent`, {
@@ -37,19 +50,23 @@ async function callModel(model, { system, parts, schema, thinkingLevel, check },
     })
   });
   if (!res.ok) {
-    rest(model);
-    throw new Error(`${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const body = await res.text();
+    const waitMs = res.status === 429 ? quotaWaitMs(body) : null;
+    rest(model, waitMs ?? REST_MS);
+    const quota = /"quotaId":\s*"([^"]+)"/.exec(body)?.[1];
+    throw Object.assign(new Error(`${res.status}${quota ? ` ${quota}` : ''}: ${body.slice(0, 300)}`), { waitMs });
   }
   const data = await res.json();
   recordGemini(model, data);
   const text = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-  const answer = JSON.parse(text);
-  if (!check(answer)) throw new Error('incomplete answer');
-  return answer;
+  let answer;
+  try { answer = JSON.parse(text); } catch { throw badReply('reply is not JSON'); }
+  if (!check(answer)) throw badReply('incomplete answer');
+  return { answer, model };
 }
 
 // رد JSON على شكل schema بالظبط، أو خطأ. مفيش رد بديل متألّف
-// check: يتأكد إن الرد كامل، ولو مش كامل بنجرب الموديل اللي بعده
+// بيرجع { answer, model }. check: يتأكد إن الرد كامل، ولو مش كامل بنجرب الموديل اللي بعده
 async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadline = Date.now() + CALL_TIMEOUT_MS, check = () => true, ...request }) {
   if (!isConfigured()) throw new Error('GEMINI_API_KEY is missing');
   const queue = [...models.filter(m => !isResting(m)), ...models.filter(isResting)];
@@ -60,6 +77,8 @@ async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadli
     let settled = false;
     let slowTimer = null;
     let lastError = new Error('Gemini: no time left');
+    let gotBadReply = false;
+    const waiting = []; // موديلات حصة الدقيقة بتاعتها خلصت: { model, at }
 
     const settle = (done, value) => {
       if (settled) return;
@@ -73,7 +92,15 @@ async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadli
       clearTimeout(slowTimer);
       const timeLeft = Math.min(CALL_TIMEOUT_MS, deadline - Date.now());
       if (queue.length === 0 || timeLeft < 1000) {
-        if (running === 0) settle(reject, lastError);
+        if (running > 0) return;
+        // كلهم رفضوا: لو فيه وقت، نستنى أقرب موديل حصته هترجع بدل ما الإجابة تروح للمدرس
+        const next = waiting.sort((a, b) => a.at - b.at).shift();
+        if (next && next.at < deadline - MIN_CALL_MS) {
+          queue.push(next.model);
+          slowTimer = setTimeout(askNext, Math.max(0, next.at - Date.now()));
+          return;
+        }
+        settle(reject, Object.assign(lastError, { badReply: gotBadReply }));
         return;
       }
       const model = queue.shift();
@@ -89,6 +116,8 @@ async function askGemini({ models = FIRST_LOOK, thinkingLevel = 'MEDIUM', deadli
         .catch(err => {
           running -= 1;
           if (settled) return;
+          gotBadReply ||= Boolean(err.badReply);
+          if (err.waitMs) waiting.push({ model, at: Date.now() + err.waitMs });
           lastError = new Error(`Gemini (${model}) ${err.message}`);
           console.warn(lastError.message);
           askNext();
