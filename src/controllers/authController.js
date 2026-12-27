@@ -3,6 +3,8 @@ const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
 const { JWT_SECRET } = require('../middlewares/auth');
 const { normalizePhone } = require('../utils/phone');
+const { getPlatformConfig } = require('../utils/platformConfig');
+const { newTrial } = require('../utils/subscription');
 
 // ==================== 1. المعلم والسنتر ====================
 exports.teacherRegister = async (req, res) => {
@@ -45,7 +47,7 @@ exports.teacherRegister = async (req, res) => {
         passwordHash,
         centerName: String(centerName).trim(),
         role: 'TEACHER',
-        subscriptionStatus: 'FREE' // الباقة المجانية الدايمة، لحد ما يشترك
+        ...newTrial(await getPlatformConfig()) // بعد التجربة بيرجع للمجانية لحد ما يشترك
       }
     });
 

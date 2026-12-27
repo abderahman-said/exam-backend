@@ -99,13 +99,51 @@ function isSubscriptionExpired(teacher, now = new Date()) {
     Boolean(teacher.subscriptionExpiresAt && new Date(teacher.subscriptionExpiresAt) < now);
 }
 
-// الباقة المجانية: اللي لسه مسجّل، أو اللي شهره المجاني أو اشتراكه خلص والمهلة عدّت
+// الباقة المجانية: اللي مالوش تجربة ولا اشتراك، أو اللي تجربته أو اشتراكه خلص والمهلة عدّت
 function isOnFreePlan(teacher) {
   if (teacher.subscriptionStatus === 'FREE' || teacher.subscriptionStatus === 'EXPIRED') return true;
   return Boolean(teacher.subscriptionExpiresAt) && daysUntil(teacher.subscriptionExpiresAt) <= -GRACE_DAYS;
 }
 
-// السعة الفعلية. studentLimit المحفوظ بيخص الباقة المدفوعة أو الشهر المجاني القديم
+// تجربة المميزات كاملة لمدة محدودة. السعة بتتحفظ مع المعلم، فتغيير الإعدادات مايأثرش على تجربة بدأت
+function newTrial(config, now = new Date()) {
+  if (config.trialDays === 0) return { subscriptionStatus: 'FREE' };
+  return {
+    subscriptionStatus: 'TRIAL',
+    subscriptionExpiresAt: new Date(now.getTime() + config.trialDays * DAY_MS),
+    studentLimit: config.trialStudents
+  };
+}
+
+// المهلة بعد ميعاد الانتهاء محسوبة من التجربة
+function isOnTrial(teacher) {
+  return teacher.subscriptionStatus === 'TRIAL' && Boolean(teacher.subscriptionExpiresAt) && !isOnFreePlan(teacher);
+}
+
+// اللي سجّل قبل ما التجربة تتعمل: لا جرّب ولا اشترك قبل كده
+const NEVER_TRIED = { subscriptionStatus: 'FREE', subscriptionExpiresAt: null };
+function canStartTrial(teacher, hasPaid, config) {
+  return config.trialDays > 0 && !hasPaid && teacher.subscriptionStatus === NEVER_TRIED.subscriptionStatus && !teacher.subscriptionExpiresAt;
+}
+
+/** يبدأ التجربة مرة واحدة بس للحساب، حتى لو الطلب اتبعت مرتين. بيرجّع false لو مش من حقه */
+async function startTrial(teacherId, config) {
+  if (config.trialDays === 0) return false;
+  const { count } = await prisma.teacher.updateMany({
+    where: { id: teacherId, ...NEVER_TRIED, payments: { none: { status: 'APPROVED' } } },
+    data: newTrial(config)
+  });
+  return count === 1;
+}
+
+// بداية حساب حد المقالي: التجربة ليها رصيد واحد من أولها لآخرها، والباقي بيتجدد كل شهر
+function essayPeriodStart(teacher, config) {
+  return teacher && isOnTrial(teacher)
+    ? new Date(new Date(teacher.subscriptionExpiresAt).getTime() - config.trialDays * DAY_MS)
+    : startOfMonth();
+}
+
+// السعة الفعلية. studentLimit المحفوظ بيخص الباقة المدفوعة أو التجربة
 function studentLimitOf(teacher, config) {
   return isOnFreePlan(teacher) ? config.freeStudents : teacher.studentLimit || DEFAULT_STUDENT_LIMIT;
 }
@@ -114,6 +152,7 @@ function studentLimitOf(teacher, config) {
 // بتاخد حد أصغر باقة تكفيها، ولو أكبر من كل الباقات بتاخد بنفس نسبة أكبر باقة
 function essayLimitOf(teacher, config) {
   if (isOnFreePlan(teacher)) return config.freeEssays;
+  if (isOnTrial(teacher)) return config.trialEssays;
   const students = studentLimitOf(teacher, config);
   const plan = config.plans.find(p => p.students >= students);
   if (plan) return plan.essays;
@@ -147,11 +186,13 @@ async function getSubscriptionState(teacherId) {
 
   const [activeStudents, config] = await Promise.all([countActiveStudents(teacherId), getPlatformConfig()]);
   const studentLimit = studentLimitOf(teacher, config);
+  const isFree = isOnFreePlan(teacher);
   return {
     activeStudents,
     studentLimit,
-    isFree: isOnFreePlan(teacher),
-    paperLimit: isOnFreePlan(teacher) ? config.freePapers : null, // null = من غير حد
+    isFree,
+    trialEnded: isFree && teacher.subscriptionStatus === 'TRIAL',
+    paperLimit: isFree ? config.freePapers : null, // null = من غير حد
     overLimit: activeStudents > studentLimit
   };
 }
@@ -222,6 +263,11 @@ module.exports = {
   countActiveStudents,
   isSubscriptionExpired,
   isOnFreePlan,
+  isOnTrial,
+  newTrial,
+  canStartTrial,
+  startTrial,
+  essayPeriodStart,
   studentLimitOf,
   essayLimitOf,
   getStudentLimit,

@@ -96,6 +96,7 @@ exports.getAllTeachers = async (req, res) => {
         centerName: t.centerName,
         subscriptionExpiresAt: t.subscriptionExpiresAt,
         planState: isFree ? (hasPaid ? 'EXPIRED' : 'FREE') : isSubscriptionExpired(t) ? 'GRACE' : hasPaid ? 'PAID' : 'TRIAL',
+        trialEnded: isFree && !hasPaid && Boolean(t.subscriptionExpiresAt),
         hasPaid,
         needsFollowUp: daysLeft !== null && daysLeft <= FOLLOW_UP_DAYS.before && daysLeft >= -FOLLOW_UP_DAYS.after,
         hasPendingPayment: t.payments.some(p => p.status === 'PENDING'),
@@ -269,7 +270,7 @@ exports.getPilotMetrics = async (req, res) => {
     const subscribed = teachers.filter(t => t.payments.length > 0);
     const renewed = subscribed.filter(t => t.payments.length > 1);
     const dueForRenewal = subscribed.filter(t => t.payments.length > 1 || isSubscriptionExpired(t));
-    // كل اللي جرّبوا مجاناً، ماعدا اللي لسه في شهرهم المجاني القديم
+    // كل اللي جرّبوا مجاناً، ماعدا اللي لسه في تجربتهم
     const triedFree = teachers.filter(t => t.payments.length > 0 || isOnFreePlan(t));
 
     return res.json({

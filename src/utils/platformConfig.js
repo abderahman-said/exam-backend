@@ -12,7 +12,11 @@ const DEFAULT_CONFIG = {
     { students: 200, price: 800, essays: 200 },
     { students: 400, price: 1400, essays: 400 }
   ],
-  // الباقة المجانية الدايمة: علشان المعلم يجرّب الدورة كاملة قبل ما يدفع
+  // تجربة كل مميزات المدفوعة، بتبدأ مع التسجيل. بعدها الحساب بيرجع للمجانية الدايمة (0 يوم = مقفولة)
+  trialDays: 14,
+  trialStudents: 30,
+  trialEssays: 30, // إجابات مقالي في التجربة كلها، مش في الشهر
+  // الباقة المجانية الدايمة
   freeStudents: 1,
   freePapers: 3, // ورقة مقروءة بالكاميرا في الشهر
   freeEssays: 3, // إجابات مقالي في الشهر للتجربة، والزيادة المدرس يصحّحها بنفسه
@@ -105,6 +109,9 @@ const PARSERS = {
   },
   whatsappNumber: parseWhatsapp,
   plans: parsePlans,
+  trialDays: parseNumber('أيام التجربة', 0, 90, true),
+  trialStudents: parseNumber('طلاب التجربة', 1, 1000, true),
+  trialEssays: parseNumber('مقالي التجربة', 0, 10000, true),
   freeStudents: parseNumber('طلاب الباقة المجانية', 1, 1000, true),
   freePapers: parseNumber('ورق الباقة المجانية', 1, 10000, true),
   freeEssays: parseNumber('مقالي الباقة المجانية', 0, 10000, true),

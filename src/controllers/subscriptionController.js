@@ -1,5 +1,5 @@
 const prisma = require('../prisma');
-const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription } = require('../utils/subscription');
+const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, isOnTrial, canStartTrial, startTrial, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription } = require('../utils/subscription');
 const { getPlatformConfig } = require('../utils/platformConfig');
 const { getEssayQuota } = require('../utils/essayQuota');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
@@ -7,8 +7,8 @@ const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, send
 // الأسعار المعروضة في الصفحة الرئيسية (من غير تسجيل دخول)
 exports.getPublicPlans = async (req, res) => {
   try {
-    const { plans, freeStudents, freePapers, freeEssays, aiMonthlyLimit } = await getPlatformConfig();
-    return res.json({ plans, freeStudents, freePapers, freeEssays, aiMonthlyLimit });
+    const { plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit } = await getPlatformConfig();
+    return res.json({ plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit });
   } catch (err) {
     console.error('Public plans error:', err);
     return res.status(500).json({ error: 'فشل جلب الأسعار' });
@@ -88,7 +88,11 @@ exports.getTeacherSubscription = async (req, res) => {
         whatsappNumber: config.whatsappNumber,
         plans,
         hasPaid,
-        isFree, // على الباقة المجانية: جديد، أو شهره المجاني أو اشتراكه خلص
+        isFree, // على الباقة المجانية: مالوش تجربة، أو تجربته أو اشتراكه خلص
+        isTrial: isOnTrial(teacher),
+        // تجربة يقدر يبدأها: للي سجّل قبل ما التجربة تتعمل
+        trialOffer: canStartTrial(teacher, hasPaid, config) ? { days: config.trialDays, students: config.trialStudents } : null,
+        freeStudents: config.freeStudents,
         freePapers: config.freePapers,
         papersUsed: isFree ? await countPapersThisMonth(teacher.id) : null,
         essays: { limit: essays.limit, used: Math.min(essays.used, essays.limit), left: essays.left }, // تصحيح المقالي الشهر ده
@@ -116,6 +120,20 @@ exports.getTeacherSubscription = async (req, res) => {
   } catch (err) {
     console.error('Subscription error:', err);
     return res.status(500).json({ error: 'فشل جلب تفاصيل الاشتراك' });
+  }
+};
+
+// بدء التجربة لحساب قديم على المجانية (الحسابات الجديدة بتبدأها مع التسجيل)
+exports.startTrial = async (req, res) => {
+  try {
+    const config = await getPlatformConfig();
+    if (!await startTrial(req.user.id, config)) {
+      return res.status(409).json({ error: 'التجربة مرة واحدة لكل حساب، ومش متاحة لحسابك.' });
+    }
+    return res.json({ message: 'تجربتك بدأت' });
+  } catch (err) {
+    console.error('Start trial error:', err);
+    return res.status(500).json({ error: 'التجربة مابدأتش. جرّب تاني.' });
   }
 };
 
