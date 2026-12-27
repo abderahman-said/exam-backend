@@ -87,7 +87,8 @@ const SYMBOLS = {
 
 /** المعادلات نص عادي. الموديل ساعات بيكتب LaTeX رغم الطلب، والطالب كان هيشوف \\frac على الشاشة */
 function plainMath(value) {
-  let out = String(value ?? '').replace(/\r/g, '');
+  // سطر جديد مكتوب حرفين \n بدل سطر فعلي
+  let out = String(value ?? '').replace(/\r/g, '').replace(/\\n(?![a-z])/g, '\n');
   if (/[\\$]/.test(out)) {
     out = out.replace(/\$\$?|\\[()[\]]/g, '').replace(/\\(?:text|mathrm|mathbf|overline|vec)\s*\{([^{}]*)\}/g, '$1').replace(/\\(?:left|right|,|;|!|quad)/g, '');
     for (let i = 0; i < 4; i++) {
@@ -105,6 +106,13 @@ function plainMath(value) {
     .replace(/_\{([^{}]*)\}/g, '$1')
     .replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
+
+// في الورق العربي «3 cm» ساعات بتبان «cm 3»
+const UNIT_FIRST = /^((?:[mkc]?m|k?g|s|m?A|k?V|W|J|N|Hz|k?Ω|m\/s)[²³]?)\s+(-?\d+(?:\.\d+)?)$/;
+const numberFirst = (option) => option.replace(UNIT_FIRST, '$2 $1');
+
+// «أمبير (A)»: الاسم لوحده أو الرمز لوحده إجابة صح
+const NAME_AND_SYMBOL = /^([\u0621-\u064A ]{2,}?)\s*\(\s*([A-Za-zΩ°µ/²³]{1,5})\s*\)$/;
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -148,7 +156,7 @@ function toQuestion(raw) {
   if (raw.unclear?.trim()) doubts.push({ about: 'text', message: `مش واضح في الورقة: ${plainMath(raw.unclear)}` });
 
   if (isChoice) {
-    let options = raw.type === 'TRUE_FALSE' ? ['صح', 'غلط'] : withoutLabels(raw.options.map(plainMath)).filter(Boolean);
+    let options = raw.type === 'TRUE_FALSE' ? ['صح', 'غلط'] : withoutLabels(raw.options.map(plainMath)).map(numberFirst).filter(Boolean);
     const count = options.length;
     if (count < 2) doubts.push({ about: 'options', message: 'الاختيارات مش واضحة، اكتبها من الورقة' });
     if (count > LETTERS.length) doubts.push({ about: 'options', message: `السؤال في الورقة فيه ${count} اختيارات، والموقع بياخد 4. راجعهم` });
@@ -176,7 +184,8 @@ function toQuestion(raw) {
     } else {
       // الفاصلة في الموقع معناها «أو»، فالإجابة الواحدة مايبقاش فيها فاصلة. ولو فيه كذا فراغ، فاصلة بين كل فراغ والتاني
       const single = answers.map(a => (acceptedAnswers(a).length > 1 ? a.replace(/\s*[،,|\n]\s*/g, ' و ') : a));
-      question.correctAnswer = single.join(single.length === countBlanks(question.text) ? '، ' : ' و ');
+      const [, name, symbol] = (single.length === 1 && NAME_AND_SYMBOL.exec(single[0])) || [];
+      question.correctAnswer = name ? `${name}، ${symbol}` : single.join(single.length === countBlanks(question.text) ? '، ' : ' و ');
     }
     if (!question.correctAnswer) doubts.push({ about: 'answer', message: 'مفيش إجابة نموذجية، اكتبها' });
     else if (raw.confidence !== 'HIGH') doubts.push({ about: 'answer', message: 'الإجابة مش مؤكدة، راجعها' });
