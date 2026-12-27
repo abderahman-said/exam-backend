@@ -273,6 +273,12 @@ function matchAllParts(studentAnswer, parts, questionText) {
   return MATCH.UNSURE;
 }
 
+/** كام جزء من المطلوب موجود أكيد في إجابة الطالب */
+function countFoundParts(studentAnswer, parts) {
+  const given = splitParts(withoutBraces(studentAnswer));
+  return parts.filter(p => given.some(g => matchShortAnswer(g, p) === MATCH.RIGHT)).length;
+}
+
 /* ============ المقارنة ============ */
 
 const isYear = (q) => !q.unit && Number.isInteger(q.value) && q.value >= 1000 && q.value <= 2100;
@@ -442,6 +448,6 @@ function editDistance(a, b) {
 }
 
 module.exports = {
-  MATCH, matchShortAnswer, matchFillBlank, matchBlanks, blankKeys, requiredParts, countBlanks, matchChoice, acceptedAnswers,
+  MATCH, matchShortAnswer, matchFillBlank, matchBlanks, blankKeys, requiredParts, countFoundParts, countBlanks, matchChoice, acceptedAnswers,
   hasOppositeWord, looksLikeTypo, isNoAnswer, normalize, compact
 };

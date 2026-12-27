@@ -2,7 +2,7 @@
 // القاعدة في الملف ده كله: لو مش متأكدين، الإجابة تروح للمدرس بسبب واضح، ومفيش درجة بتتخمّن
 const { askGemini, textPart, imagePart, FIRST_LOOK, SECOND_LOOK, THIRD_LOOK } = require('./gemini');
 const {
-  MATCH, matchFillBlank, matchBlanks, blankKeys, requiredParts, matchChoice, hasOppositeWord, looksLikeTypo, isNoAnswer, normalize, compact
+  MATCH, matchFillBlank, matchBlanks, blankKeys, requiredParts, countFoundParts, matchChoice, hasOppositeWord, looksLikeTypo, isNoAnswer, normalize, compact
 } = require('../utils/answerMatch');
 
 const REVIEW = {
@@ -77,6 +77,8 @@ async function askTogether(items, ask, read, isComplete) {
   try {
     const { answer, model } = await ask(items, { check: a => completeIn(a).some(Boolean), stopOnBadReply: true });
     results = completeIn(answer).map((r, i) => r && read(r, items[i], model));
+    // أرقام بس، من غير كلام الطالب: علشان نعرف من السجل الرد ناقص إيه
+    if (results.includes(null)) console.warn(`Gemini (${model}) reply ids: ${JSON.stringify(list(answer.results).map(r => [r.id, list(r.points).map(p => p.id)]))}`);
   } catch (err) {
     if (!err.badReply) throw err;
   }
@@ -127,7 +129,7 @@ items فيها إجابات طالب واحد. صحّح كل سؤال لوحده
 2. قارن بالمعنى مش بالألفاظ: مرادفات، وعامية، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة. لو الطالب كتب معلومة صح علمياً وبتجاوب السؤال بس مش في الإجابة النموذجية، احسبها وخلّي confidence = MEDIUM.
 3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة، والمصطلحات القريبة في الكتابة (ميتوزي وميوزي، كبريتات وكبريتيد). لو المعنى معكوس العنصر NONE. كلام عام من غير المعلومة المطلوبة مش إجابة.
 4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس. لو كتب الناتج الصح من غير خطوات، ياخد درجة الناتج بس. ولو الناتج طلع صح بالصدفة من قانون غلط، درجة الناتج NONE.
-5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. حتى لو كذا عنصر في rubric مكتوبين زي بعض، رد على كل واحد منهم بالـ id بتاعه.
+5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. حتى لو كذا عنصر في rubric مكتوبين زي بعض، رد على كل واحد منهم بالـ id بتاعه. ترقيم العناصر بيبدأ من 1 في كل سؤال.
    العنصر اللي أوله «واحد من:»: اكتب في matched البديل اللي كلام الطالب معناه، منسوخ من العنصر نفسه. لو جملتين معناهم نفس البديل بكلام مختلف («الشمس» و«أشعة الشمس»)، دي إجابة واحدة: التانية NONE. أي عنصر تاني، سيب matched فاضية.
 6. status: FULL العنصر كامل وصح، PARTIAL جزء منه صح (نص درجة العنصر في العادي)، NONE مش موجود أو غلط. awarded درجة العنصر.
 7. evidence: الجملة اللي اعتمدت عليها منسوخة بالحرف من كلام الطالب. لو NONE سيبها فاضية.
@@ -152,6 +154,17 @@ const ESSAY_SCHEMA = resultsOf({
   confidence: CONFIDENCE
 });
 
+/**
+ * علامة لكل عنصر في rubric بترتيبه، أو null لو فيه عنصر ناقص.
+ * في طلب فيه كذا سؤال، الموديل ساعات بيكمّل ترقيم العناصر من سؤال للي بعده (3، 4 بدل 1، 2)
+ */
+function marksInOrder(result, rubric) {
+  const points = list(result.points);
+  if (points.length !== rubric.points.length) return null;
+  const sorted = [...points].sort((a, b) => a.id - b.id);
+  return sorted.every((p, i) => p.id === sorted[0].id + i) ? sorted : null;
+}
+
 const plain = (text) => compact(normalize(text)).replace(/[^\p{L}\p{N}]/gu, '');
 
 // نفس الإجابة النموذجية بالحرف: درجة كاملة من غير ذكاء اصطناعي
@@ -167,8 +180,9 @@ function readEssayMarks(result, { rubric, typed, image }, model) {
   const source = plain(`${typed} ${transcription}`);
   let evidenceFound = true;
   const alreadyCounted = new Set();
+  const marks = marksInOrder(result, rubric);
   const points = rubric.points.map((point, i) => {
-    const mark = result.points.find(p => p.id === i + 1);
+    const mark = marks[i];
     const partial = Math.min(point.marks, Math.max(0, Number(mark.awarded) || 0));
     let awarded = mark.status === 'FULL' ? point.marks : mark.status === 'NONE' ? 0 : partial;
     let note = String(mark.note || '').trim();
@@ -247,7 +261,7 @@ const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items
     })
   ],
   schema: ESSAY_SCHEMA, models, deadline, ...options
-}), readEssayMarks, (r, e) => e.rubric.points.every((_, k) => list(r.points).filter(p => p.id === k + 1).length === 1));
+}), readEssayMarks, (r, e) => marksInOrder(r, e.rubric) !== null);
 
 // درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية. الصورة بتتقري مرتين دايماً: غلطة في قراية رقم بتغيّر الدرجة
 const isCertain = (marks, item) => !item.image && marks.confidence === 'HIGH' && marks.evidenceFound
@@ -476,7 +490,8 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
           const opposite = b.verdict === 'CORRECT' && hasOppositeWord(p.key, p.given);
           const agreed = a.verdict === b.verdict && b.confidence !== 'LOW' && p.key?.trim() && !opposite;
           // جزء صح وجزء غلط ومش عارفين نفصلهم: الدرجة قرار المدرس
-          if ((p.blanks || p.required) && agreed && b.verdict === 'INCORRECT' && b.correctBlanks > 0) {
+          const someRight = b.correctBlanks > 0 || (p.required && countFoundParts(p.given, p.required) > 0);
+          if ((p.blanks || p.required) && agreed && b.verdict === 'INCORRECT' && someRight) {
             settle(p, b, REVIEW.SOME_BLANKS);
             return;
           }
