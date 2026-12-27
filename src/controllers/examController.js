@@ -13,12 +13,12 @@ const { getSubscriptionState, countPapersThisMonth, pickByName, firstNamesDiffer
 const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questionsForModel, buildExamModels } = require('../utils/examModels');
 const crypto = require('crypto');
 const { extractQuestionsFromPaper, recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
-const { gradeEssay, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
+const { gradeEssays, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
 const {
-  readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, ensureRubric, sumDegrees
+  readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, examRubrics, sumDegrees
 } = require('../services/examGrading');
 const { isConfigured: isAIConfigured } = require('../services/gemini');
-const { AI_KIND, trackAI, trackEssay } = require('../utils/aiUsage');
+const { AI_KIND, trackAI, trackEssays } = require('../utils/aiUsage');
 const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
 const { toStudentQuestion } = require('../utils/studentQuestion');
 const {
@@ -726,7 +726,7 @@ exports.submitExam = async (req, res) => {
       const image = answerImages.get(ans.answerImageUrl) || null;
       const id = crypto.randomUUID();
       const direct = gradeDirectly(question, answerGiven, Boolean(image));
-      if (!direct) open.push({ id, question, answerGiven, image });
+      if (!direct) open.push({ id, attemptId: attempt.id, question, answerGiven, image });
       rows.set(question.id, {
         id,
         attemptId: attempt.id,
@@ -791,6 +791,7 @@ async function reserveEssayEntries(entries, { exam, studentId }) {
 async function gradeAndSave(entries, { exam, studentId = null }) {
   await reserveEssayEntries(entries, { exam, studentId });
   await gradeOpenAnswers(entries, {
+    examId: exam.id,
     subject: exam.title,
     deadline: Date.now() + SUBMIT_GRADING_MS,
     track: (fn) => trackAI({ kind: AI_KIND.GRADE, teacherId: exam.teacherId, studentId }, fn),
@@ -847,9 +848,9 @@ exports.gradePendingAnswers = async (req, res) => {
       attempt: { examId: exam.id }, needsReview: true,
       reviewReason: { in: (await getEssayQuota(exam.teacherId)).left > 0 ? UNGRADED : [REVIEW.UNAVAILABLE] }
     });
-    const batch = await prisma.studentAnswer.findMany({ where: await waiting(), include: { question: true }, orderBy: { id: 'asc' }, take: 12 });
+    const batch = await prisma.studentAnswer.findMany({ where: await waiting(), include: { question: true }, orderBy: [{ attemptId: 'asc' }, { id: 'asc' }], take: 12 });
     const entries = await Promise.all(batch.map(async (ans) => ({
-      id: ans.id, question: readQuestion(ans.question), answerGiven: ans.answerGiven, image: await readImage(ans.answerImageUrl)
+      id: ans.id, attemptId: ans.attemptId, question: readQuestion(ans.question), answerGiven: ans.answerGiven, image: await readImage(ans.answerImageUrl)
     })));
     await gradeAndSave(entries, { exam });
     for (const attemptId of new Set(batch.map(ans => ans.attemptId))) await refreshScore(attemptId);
@@ -1371,7 +1372,7 @@ exports.aiGradeEssay = async (req, res) => {
         questionText: question.text, modelAnswer: question.modelAnswer, studentText: answer.answerGiven,
         image: await readImage(answer.answerImageUrl), figure, maxDegree: question.degree, subject
       };
-      prepareRubric = () => ensureRubric(question, figure, { subject, deadline }).catch(() => null);
+      prepareRubric = async () => (await examRubrics(answer.attempt.exam.id, { subject, deadline }).catch(() => null))?.get(question.id);
     } else {
       const { questionText, modelAnswer, subject = 'عام', studentAnswer = '' } = req.body;
       const sheet = req.body.imageBase64 ? parseSheetImage(req.body.imageBase64, req.body.imageMimeType || 'image/jpeg') : null;
@@ -1392,7 +1393,7 @@ exports.aiGradeEssay = async (req, res) => {
         essayLimitReached: true
       });
     }
-    const graded = await trackEssay(usageId, async () => gradeEssay({ ...essay, rubric: await prepareRubric(), deadline }));
+    const [graded] = await trackEssays([usageId], async () => gradeEssays([{ ...essay, rubric: await prepareRubric() }], { subject: essay.subject, deadline }));
     if (graded.reviewReason === REVIEW.UNAVAILABLE) return sendGradingUnavailable(res);
     if (graded.graded === false) {
       return res.status(422).json({ error: 'الخط أو الصورة مش مقروءين كفاية، فمفيش درجة اتقترحت. صوّرها تاني في إضاءة أحسن.' });

@@ -21,7 +21,8 @@ const data = (value) => textPart(`DATA:\n${JSON.stringify(value)}`);
 
 /* ============ توزيع درجات السؤال ============ */
 
-const RUBRIC_SYSTEM = `أنت مدرس مصري خبير بتجهّز توزيع درجات سؤال قبل ما يتصحّح. ${DATA_RULE}
+const RUBRIC_SYSTEM = `أنت مدرس مصري خبير بتجهّز توزيع درجات سؤال أو أكتر قبل ما يتصحّحوا. ${DATA_RULE}
+لكل سؤال في items لوحده، وترد على كل id مرة واحدة:
 1. حل السؤال بنفسك الأول، وبعدها قارن حلك بالإجابة النموذجية.
 2. قسّم درجة السؤال على العناصر المطلوبة في الإجابة النموذجية (من عنصر لـ 6 عناصر). مجموع marks لازم يساوي maxDegree بالظبط، بأنصاف أو أرباع درجات.
 3. لو المدرس كاتب الدرجات جوه الإجابة النموذجية، امشي عليها.
@@ -29,21 +30,51 @@ const RUBRIC_SYSTEM = `أنت مدرس مصري خبير بتجهّز توزيع
 5. في المسائل: افصل القانون عن التعويض عن الناتج والوحدة. لو السؤال بيطلب عدد معيّن (اذكر سببين)، كل واحد عنصر.
 6. modelProblem: لو الإجابة النموذجية فيها غلط علمي أو حسابي أكيد، اكتبه في سطر واحد بالعامية المصرية. لو سليمة أو مش متأكد، سيبها فاضية.`;
 
-const RUBRIC_SCHEMA = {
+// رد فيه عنصر لكل سؤال
+const resultsOf = (properties) => ({
   type: 'object',
   properties: {
-    points: {
-      type: 'array', minItems: 1, maxItems: 6,
-      items: {
-        type: 'object',
-        properties: { requirement: { type: 'string' }, marks: { type: 'number' } },
-        required: ['requirement', 'marks']
-      }
-    },
-    modelProblem: { type: 'string' }
+    results: {
+      type: 'array',
+      items: { type: 'object', properties: { id: { type: 'integer' }, ...properties }, required: ['id', ...Object.keys(properties)] }
+    }
   },
-  required: ['points', 'modelProblem']
-};
+  required: ['results']
+});
+
+const RUBRIC_SCHEMA = resultsOf({
+  points: {
+    type: 'array', minItems: 1, maxItems: 6,
+    items: {
+      type: 'object',
+      properties: { requirement: { type: 'string' }, marks: { type: 'number' } },
+      required: ['requirement', 'marks']
+    }
+  },
+  modelProblem: { type: 'string' }
+});
+
+/**
+ * كذا سؤال في طلب واحد، علشان الحصة اليومية بالطلب مش بالكلام.
+ * ask(items) بترجّع { answer, model }، وread(result, item, model) بتقرا نتيجة كل سؤال.
+ * لو الرد على المجموعة ناقص، كل سؤال بيتسأل لوحده علشان سؤال واحد مايوقّفش الباقي. null: ماتقراش
+ */
+async function askTogether(items, ask, read) {
+  try {
+    const { answer, model } = await ask(items);
+    const byId = new Map(answer.results.map(r => [r.id, r]));
+    return items.map((item, i) => read(byId.get(i + 1), item, model));
+  } catch (err) {
+    if (!err.badReply || items.length < 2) throw err;
+    const alone = await Promise.allSettled(items.map(item => askTogether([item], ask, read)));
+    return alone.map(r => (r.status === 'fulfilled' ? r.value[0] : null));
+  }
+}
+
+const answersEach = (items, isComplete) => (answer) => items.every((item, i) => {
+  const found = list(answer.results).filter(r => r.id === i + 1);
+  return found.length === 1 && isComplete(found[0], item);
+});
 
 const isRubric = (rubric, maxDegree) => list(rubric?.points).length > 0
   && rubric.points.every(p => p.requirement && p.marks > 0)
@@ -66,24 +97,23 @@ function toRubric(answer, maxDegree) {
   return { points, modelProblem: String(answer.modelProblem || '').trim() };
 }
 
-async function buildRubric({ questionText, modelAnswer, figure, maxDegree, subject, deadline }) {
-  const answer = await askGemini({
-    system: RUBRIC_SYSTEM,
-    parts: [
-      ...(figure ? [textPart('رسمة السؤال:'), imagePart(figure)] : []),
-      data({ subject, question: questionText, modelAnswer: modelAnswer || '', maxDegree })
-    ],
-    schema: RUBRIC_SCHEMA, models: SECOND_LOOK, deadline,
-    check: a => list(a.points).some(p => p.requirement && Number(p.marks) > 0)
-  });
-  return toRubric(answer, maxDegree);
-}
+/** items: [{ questionText, modelAnswer, figure, maxDegree }]. توزيع لكل سؤال بنفس الترتيب، أو null */
+const buildRubrics = (items, { subject, deadline } = {}) => askTogether(items, (group) => askGemini({
+  system: RUBRIC_SYSTEM,
+  parts: [
+    ...group.flatMap((q, i) => (q.figure ? [textPart(`رسمة سؤال ${i + 1}:`), imagePart(q.figure)] : [])),
+    data({ subject, items: group.map((q, i) => ({ id: i + 1, question: q.questionText, modelAnswer: q.modelAnswer || '', maxDegree: q.maxDegree })) })
+  ],
+  schema: RUBRIC_SCHEMA, models: SECOND_LOOK, deadline,
+  check: answersEach(group, r => list(r.points).some(p => p.requirement && Number(p.marks) > 0))
+}), (result, item) => toRubric(result, item.maxDegree));
 
 /* ============ المقالي ============ */
 
 const ESSAY_SYSTEM = `أنت مصحّح امتحانات مصري دقيق وعادل. ${DATA_RULE}
-صحّح كل عنصر في rubric لوحده:
-1. لو فيه صورة، اكتب في transcription كل اللي الطالب كتبه بالحرف زي ما هو بأخطائه، من غير ما تصلّح أو تكمّل. الكلام المشطوب مايتحسبش. لو أغلب الإجابة مش مقروء، readable = false.
+items فيها إجابات طالب واحد. صحّح كل سؤال لوحده على إجابته هو وصورته هو بس، وترد على كل id مرة واحدة. ماتاخدش كلام من إجابة سؤال لسؤال تاني.
+في كل سؤال، صحّح كل عنصر في rubric لوحده:
+1. لو السؤال ليه صورة إجابة، اكتب في transcription كل اللي الطالب كتبه بالحرف زي ما هو بأخطائه، من غير ما تصلّح أو تكمّل. الكلام المشطوب مايتحسبش. لو أغلب الإجابة مش مقروء، readable = false. من غير صورة، سيب transcription فاضية وreadable = true.
 2. قارن بالمعنى مش بالألفاظ: مرادفات، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة.
 3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة. لو المعنى معكوس العنصر NONE.
 4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس.
@@ -94,26 +124,22 @@ const ESSAY_SYSTEM = `أنت مصحّح امتحانات مصري دقيق وع�
 9. confidence: HIGH لو مدرس تاني هيدّي نفس الدرجة بالظبط، MEDIUM لو ممكن يختلف في جزء بسيط، LOW لو الخط أو المعنى محتمل أكتر من تفسير.
 لو مفيش إجابة نموذجية، حل السؤال بنفسك وصحّح على حلك.`;
 
-const ESSAY_SCHEMA = {
-  type: 'object',
-  properties: {
-    readable: { type: 'boolean' },
-    transcription: { type: 'string' },
-    points: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'integer' }, evidence: { type: 'string' }, note: { type: 'string' },
-          status: { type: 'string', enum: ['FULL', 'PARTIAL', 'NONE'] }, awarded: { type: 'number' }
-        },
-        required: ['id', 'evidence', 'note', 'status', 'awarded']
-      }
-    },
-    confidence: CONFIDENCE
+const ESSAY_SCHEMA = resultsOf({
+  readable: { type: 'boolean' },
+  transcription: { type: 'string' },
+  points: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' }, evidence: { type: 'string' }, note: { type: 'string' },
+        status: { type: 'string', enum: ['FULL', 'PARTIAL', 'NONE'] }, awarded: { type: 'number' }
+      },
+      required: ['id', 'evidence', 'note', 'status', 'awarded']
+    }
   },
-  required: ['readable', 'transcription', 'points', 'confidence']
-};
+  confidence: CONFIDENCE
+});
 
 const plain = (text) => compact(normalize(text)).replace(/[^\p{L}\p{N}]/gu, '');
 
@@ -122,11 +148,12 @@ const sameAsModel = (studentText, modelAnswer) => Boolean(modelAnswer) && plain(
   && compact(normalize(studentText)) === compact(normalize(modelAnswer));
 
 // الدرجة بنجمعها إحنا من العناصر، مش رقم الموديل كتبه
-function readEssayMarks(answer, rubric, studentText) {
-  const source = plain(`${studentText} ${answer.transcription}`);
+function readEssayMarks(result, { rubric, typed, image }, model) {
+  const transcription = image ? String(result.transcription || '') : '';
+  const source = plain(`${typed} ${transcription}`);
   let evidenceFound = true;
   const points = rubric.points.map((point, i) => {
-    const mark = answer.points.find(p => p.id === i + 1);
+    const mark = result.points.find(p => p.id === i + 1);
     const partial = Math.min(point.marks, Math.max(0, Number(mark.awarded) || 0));
     const awarded = mark.status === 'FULL' ? point.marks : mark.status === 'NONE' ? 0 : partial;
     // ادّى درجة على كلام الطالب ماكتبوش
@@ -137,10 +164,11 @@ function readEssayMarks(answer, rubric, studentText) {
   return {
     points,
     score: round(points.reduce((sum, p) => sum + p.awarded, 0)),
-    transcription: answer.transcription,
-    readable: answer.readable,
-    confidence: answer.confidence,
-    evidenceFound
+    transcription,
+    readable: !image || result.readable,
+    confidence: result.confidence,
+    evidenceFound,
+    model
   };
 }
 
@@ -159,65 +187,90 @@ const failed = (maxDegree, reviewReason, transcription = '') => ({
   score: 0, maxDegree, needsReview: true, reviewReason, points: [], transcription, graded: false
 });
 
-/**
- * تصحيح إجابة مقالي مكتوبة أو مصوّرة أو الاتنين.
- * image وfigure شكلهم { data: Buffer, mimeType }. rubric من buildRubric، ولو مش موجود بيتعمل هنا
- */
-async function gradeEssay({ questionText, modelAnswer, rubric, studentText = '', image, figure, maxDegree, subject, deadline }) {
-  const typed = String(studentText || '').trim().slice(0, MAX_ANSWER_CHARS);
-  if (!typed && !image) return { score: 0, maxDegree, needsReview: false, reviewReason: null, points: [], transcription: '' };
-  if (!image && sameAsModel(typed, modelAnswer)) {
-    return { score: maxDegree, maxDegree, needsReview: false, reviewReason: null, transcription: '', points: [{ requirement: 'مطابقة للإجابة النموذجية', marks: maxDegree, awarded: maxDegree, note: '' }] };
+const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items, (group) => askGemini({
+  system: ESSAY_SYSTEM,
+  parts: [
+    ...group.flatMap((e, i) => [
+      ...(e.figure ? [textPart(`رسمة سؤال ${i + 1}:`), imagePart(e.figure)] : []),
+      ...(e.image ? [textPart(`صورة إجابة الطالب على سؤال ${i + 1}:`), imagePart(e.image)] : [])
+    ]),
+    data({
+      subject,
+      items: group.map((e, i) => ({
+        id: i + 1, question: e.questionText, modelAnswer: e.modelAnswer || '',
+        rubric: e.rubric.points.map((p, k) => ({ id: k + 1, requirement: p.requirement, marks: p.marks })),
+        studentAnswer: e.typed, hasAnswerPhoto: Boolean(e.image)
+      }))
+    })
+  ],
+  schema: ESSAY_SCHEMA, models, deadline,
+  check: answersEach(group, (r, e) => e.rubric.points.every((_, k) => list(r.points).filter(p => p.id === k + 1).length === 1))
+}), readEssayMarks);
+
+// درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية
+const isCertain = (marks, maxDegree) => marks.readable && marks.confidence === 'HIGH' && marks.evidenceFound && marks.score >= maxDegree;
+
+function compareLooks(first, second, maxDegree) {
+  if (!second) return first.readable ? essayResult(first, maxDegree, REVIEW.UNSURE) : failed(maxDegree, REVIEW.UNREADABLE);
+  if (!first.readable || !second.readable) return failed(maxDegree, REVIEW.UNREADABLE, second.transcription || first.transcription);
+  if (!closeScores(first.score, second.score, maxDegree)) {
+    // المؤقتة هي الأقل: زيادة الدرجة بعد مراجعة المدرس أحسن من نقصها
+    return essayResult(first.score < second.score ? first : second, maxDegree, `اتصحّحت مرتين بدرجتين مختلفتين: ${first.score} و${second.score}`);
   }
+  return essayResult(second, maxDegree, second.confidence === 'LOW' || !second.evidenceFound ? REVIEW.UNSURE : null);
+}
 
-  const look = async (scale, models) => readEssayMarks(await askGemini({
-    system: ESSAY_SYSTEM,
-    parts: [
-      ...(figure ? [textPart('رسمة السؤال:'), imagePart(figure)] : []),
-      ...(image ? [textPart('صورة إجابة الطالب:'), imagePart(image)] : []),
-      data({
-        subject, question: questionText, modelAnswer: modelAnswer || '',
-        rubric: scale.points.map((p, i) => ({ id: i + 1, requirement: p.requirement, marks: p.marks })),
-        studentAnswer: typed
-      })
-    ],
-    schema: ESSAY_SCHEMA, models, deadline,
-    check: a => scale.points.every((_, i) => list(a.points).filter(p => p.id === i + 1).length === 1)
-  }), scale, typed);
+function gradeWithoutAI({ modelAnswer, maxDegree, typed, image }) {
+  const settled = { maxDegree, needsReview: false, reviewReason: null, transcription: '' };
+  if (!typed && !image) return { ...settled, score: 0, points: [] };
+  if (image || !sameAsModel(typed, modelAnswer)) return null;
+  return { ...settled, score: maxDegree, points: [{ requirement: 'مطابقة للإجابة النموذجية', marks: maxDegree, awarded: maxDegree, note: '' }] };
+}
 
-  let first;
-  let scale = rubric;
+/**
+ * تصحيح إجابات مقالي لطالب واحد، مكتوبة أو مصوّرة أو الاتنين، في طلب واحد. واللي مش متأكدين منها في طلب تاني.
+ * essays: [{ questionText, modelAnswer, rubric, studentText, image, figure, maxDegree }]
+ * image وfigure شكلهم { data: Buffer, mimeType }. rubric من buildRubrics، ولو مش موجود بيتعمل هنا
+ */
+async function gradeEssays(essays, { subject, deadline } = {}) {
+  const items = essays.map(e => ({ ...e, typed: String(e.studentText || '').trim().slice(0, MAX_ANSWER_CHARS) }));
+  const results = items.map(gradeWithoutAI);
+  const settle = (item, graded) => {
+    const reason = graded.reviewReason || (String(item.modelAnswer || '').trim() ? null : REVIEW.NO_MODEL);
+    results[items.indexOf(item)] = { ...graded, needsReview: Boolean(reason), reviewReason: reason };
+  };
+
   try {
-    if (!isRubric(scale, maxDegree)) scale = await buildRubric({ questionText, modelAnswer, figure, maxDegree, subject, deadline });
-    first = await look(scale, FIRST_LOOK);
+    const open = items.filter((_, i) => !results[i]);
+    const unsplit = open.filter(e => !isRubric(e.rubric, e.maxDegree));
+    if (unsplit.length > 0) {
+      const rubrics = await buildRubrics(unsplit, { subject, deadline });
+      unsplit.forEach((e, i) => { e.rubric = rubrics[i]; });
+    }
+    const ready = open.filter(e => e.rubric);
+    const firstLooks = ready.length > 0 ? await lookAtEssays(ready, FIRST_LOOK, { subject, deadline }) : [];
+
+    // أي حاجة غير الكاملة المؤكدة بتتصحّح مرة كمان من الأول، بموديل تاني ومن غير ما يشوف التصحيح الأول
+    const doubtful = [];
+    ready.forEach((item, i) => {
+      const first = firstLooks[i];
+      if (!first) return;
+      if (isCertain(first, item.maxDegree)) settle(item, essayResult(first, item.maxDegree));
+      else doubtful.push({ item, first });
+    });
+    if (doubtful.length > 0) {
+      const used = new Set(doubtful.map(d => d.first.model));
+      const secondLooks = await lookAtEssays(doubtful.map(d => d.item), SECOND_LOOK.filter(m => !used.has(m)), { subject, deadline })
+        .catch(err => {
+          console.error('Essay second look failed:', err.message);
+          return [];
+        });
+      doubtful.forEach(({ item, first }, i) => settle(item, compareLooks(first, secondLooks[i], item.maxDegree)));
+    }
   } catch (err) {
     console.error('Essay grading failed:', err.message);
-    return failed(maxDegree, REVIEW.UNAVAILABLE);
   }
-
-  // درجة كاملة ومتأكد منها: خلاص. أي حاجة تانية بتتصحّح مرة كمان من الأول من غير ما يشوف التصحيح الأول
-  const certain = first.readable && first.confidence === 'HIGH' && first.evidenceFound && first.score >= maxDegree;
-  let marks = first;
-  let reason = null;
-  if (!certain) {
-    try {
-      const second = await look(scale, SECOND_LOOK);
-      if (!first.readable || !second.readable) return failed(maxDegree, REVIEW.UNREADABLE, second.transcription || first.transcription);
-      marks = second;
-      if (!closeScores(first.score, second.score, maxDegree)) {
-        // المؤقتة هي الأقل: زيادة الدرجة بعد مراجعة المدرس أحسن من نقصها
-        marks = first.score < second.score ? first : second;
-        reason = `اتصحّحت مرتين بدرجتين مختلفتين: ${first.score} و${second.score}`;
-      } else if (second.confidence === 'LOW' || !second.evidenceFound) {
-        reason = REVIEW.UNSURE;
-      }
-    } catch (err) {
-      console.error('Essay second look failed:', err.message);
-      reason = first.readable ? REVIEW.UNSURE : REVIEW.UNREADABLE;
-    }
-  }
-  if (!reason && !String(modelAnswer || '').trim()) reason = REVIEW.NO_MODEL;
-  return essayResult(marks, maxDegree, reason);
+  return results.map((r, i) => r || failed(items[i].maxDegree, REVIEW.UNAVAILABLE));
 }
 
 // ملاحظة التصحيح اللي بتظهر للمدرس، سطر لكل عنصر
@@ -261,7 +314,7 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
   });
 
   const look = async (indexes, models) => {
-    const answer = await askGemini({
+    const { answer, model } = await askGemini({
       system: SHORT_SYSTEM,
       parts: [data({
         subject,
@@ -273,14 +326,14 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
       schema: SHORT_SCHEMA, models, thinkingLevel: 'LOW', deadline,
       check: a => indexes.every(i => list(a.results).filter(r => r.id === i).length === 1)
     });
-    return new Map(answer.results.map(r => [r.id, r]));
+    return { model, byId: new Map(answer.results.map(r => [r.id, r])) };
   };
 
   const open = results.flatMap((r, i) => (r ? [] : [i]));
   if (open.length === 0) return results;
 
   try {
-    const first = await look(open, FIRST_LOOK);
+    const { model: firstModel, byId: first } = await look(open, FIRST_LOOK);
     const settle = (i, r, reviewReason = null) => {
       results[i] = { isCorrect: r.verdict === 'CORRECT', needsReview: Boolean(reviewReason), reviewReason, note: r.reason };
     };
@@ -293,7 +346,7 @@ async function gradeShortAnswers(items, { subject, deadline } = {}) {
       return true;
     });
     if (doubtful.length > 0) {
-      const second = await look(doubtful, SECOND_LOOK);
+      const { byId: second } = await look(doubtful, SECOND_LOOK.filter(m => m !== firstModel));
       doubtful.forEach(i => {
         const [a, b] = [first.get(i), second.get(i)];
         const agreed = a.verdict === b.verdict && b.confidence !== 'LOW' && items[i].correctAnswer?.trim();
@@ -354,7 +407,7 @@ async function checkAnswerKey(questions, { subject, deadline } = {}) {
     check: a => chunk.every(q => list(a.results).filter(r => r.id === q.id).length === 1)
   })));
 
-  return answers.flatMap(a => a.results).filter(r => {
+  return answers.flatMap(a => a.answer.results).filter(r => {
     const q = questions[r.id];
     if (!q || r.confidence !== 'HIGH') return false;
     if (q.type === 'MCQ') return !matchChoice(r.answer, q.correctAnswer);
@@ -363,4 +416,4 @@ async function checkAnswerKey(questions, { subject, deadline } = {}) {
   }).map(r => ({ index: r.id, suggestedAnswer: String(r.answer).trim(), reason: String(r.reason).trim() }));
 }
 
-module.exports = { buildRubric, isRubric, gradeEssay, essayNote, sameAsModel, gradeShortAnswers, checkAnswerKey, matchChoice, REVIEW };
+module.exports = { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, checkAnswerKey, matchChoice, REVIEW };
