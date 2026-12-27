@@ -38,6 +38,7 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // خدمة ملفات الـ PDF والصور المرفوعة للامتحانات
+app.get('/uploads/:id', require('./utils/files').sendFile);
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
 // Routes
@@ -173,6 +174,9 @@ app.use((err, req, res, next) => {
   console.error(`[${new Date().toISOString()}] Error at ${req.method} ${req.originalUrl}:`, err);
   if (res.headersSent) {
     return next(err);
+  }
+  if (err.name === 'MulterError') {
+    return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'الملف أكبر من 4 ميجا. صغّره وارفعه تاني.' : 'الملف مااترفعش. حدّث الصفحة وجرّب تاني.' });
   }
   return res.status(err.status || 500).json({
     error: err.message || 'حدث خطأ غير متوقع في خادم المنصة'

@@ -3,7 +3,7 @@ const prisma = require('../prisma');
 const { isMissingTable } = require('./platformConfig');
 const { startOfMonth } = require('./subscription');
 
-const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', EXTRACT: 'EXTRACT' };
+const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', ESSAY: 'ESSAY', EXTRACT: 'EXTRACT' };
 const STUDENT_KINDS = [AI_KIND.CHAT, AI_KIND.EXPLAIN];
 
 const storage = new AsyncLocalStorage();
@@ -20,6 +20,25 @@ async function trackAI({ kind, teacherId = null, studentId = null }, fn) {
       await prisma.aiUsage.create({ data: { kind, teacherId, studentId, ...tokens } })
         .catch(err => console.error('AI usage log failed:', err.message));
     }
+  }
+}
+
+// إجابة مقالي محجوزة من رصيد المعلم. لو ماطلعتش بدرجة (الخدمة واقفة أو الصورة مش مقروءة)
+// بترجع لرصيده، وتكلفتها بتفضل متسجلة
+async function trackEssay(usageId, fn) {
+  const usage = { calls: 0, inputTokens: 0, outputTokens: 0, model: null };
+  let graded = false;
+  try {
+    const result = await storage.run(usage, fn);
+    graded = result.graded !== false;
+    return result;
+  } finally {
+    const { calls, ...tokens } = usage;
+    const where = { id: usageId };
+    await (calls === 0
+      ? prisma.aiUsage.deleteMany({ where })
+      : prisma.aiUsage.updateMany({ where, data: { ...tokens, kind: graded ? AI_KIND.ESSAY : AI_KIND.GRADE } })
+    ).catch(err => console.error('Essay usage log failed:', err.message));
   }
 }
 
@@ -56,4 +75,4 @@ async function remainingStudentAI(studentId, limit) {
   }
 }
 
-module.exports = { AI_KIND, trackAI, recordTokens, recordGemini, costEGP, remainingStudentAI };
+module.exports = { AI_KIND, trackAI, trackEssay, recordTokens, recordGemini, costEGP, remainingStudentAI };

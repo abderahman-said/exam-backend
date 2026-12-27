@@ -5,33 +5,45 @@ const DEFAULT_CONFIG = {
   // WHATSAPP: المعلم يكمّل الاشتراك على واتساب والأدمن يفعّل الباقة | TRANSFER: إشعار تحويل من داخل الموقع
   paymentChannel: 'WHATSAPP',
   whatsappNumber: '',
-  // سعر شهري ثابت، والباقة تتعرّف بسعة الطلاب
+  // سعر شهري ثابت، والباقة تتعرّف بسعة الطلاب. essays: إجابات مقالي بيصحّحها الذكاء الاصطناعي في الشهر
   plans: [
-    { students: 50, price: 250 },
-    { students: 100, price: 450 },
-    { students: 200, price: 800 },
-    { students: 400, price: 1400 }
+    { students: 50, price: 250, essays: 50 },
+    { students: 100, price: 450, essays: 100 },
+    { students: 200, price: 800, essays: 200 },
+    { students: 400, price: 1400, essays: 400 }
   ],
   // الباقة المجانية الدايمة: علشان المعلم يجرّب الدورة كاملة قبل ما يدفع
   freeStudents: 1,
   freePapers: 3, // ورقة مقروءة بالكاميرا في الشهر
+  freeEssays: 3, // إجابات مقالي في الشهر للتجربة، والزيادة المدرس يصحّحها بنفسه
   // شرح وشات مستر كَنترول: عدد المرات لكل طالب في الشهر في الباقات المدفوعة (0 = مقفول)
   aiMonthlyLimit: 5,
   // كل ورقة ممسوحة يراجعها المعلم قبل التسجيل، علشان نقيس دقة القراءة
   pilotMode: false,
-  // لحساب التكلفة التقديرية: سعر Gemini 3 Flash لكل مليون توكن، وسعر الدولار
-  aiInputUsdPerM: 0.5,
-  aiOutputUsdPerM: 3,
+  // لحساب التكلفة التقديرية: سعر Gemini 3.8 Flash من يناير 2027 لكل مليون توكن، وسعر الدولار
+  aiInputUsdPerM: 1.5,
+  aiOutputUsdPerM: 7.5,
   usdToEgp: 50
 };
 
 // الجداول الجديدة لسه ماتعملتش في قاعدة البيانات (prisma db push)
 const isMissingTable = (err) => err?.code === 'P2021';
 
+// الباقات المحفوظة قبل حد المقالي: إجابة لكل طالب
+const withEssays = (plan) => ({ ...plan, essays: plan.essays ?? plan.students });
+
+// الأسعار الافتراضية القديمة اتحفظت مع باقي الإعدادات من غير ما الأدمن يكتبها، وبتطلّع التكلفة أقل من الحقيقة
+function withoutOldPrices(data) {
+  if (data.aiInputUsdPerM !== 0.5 || data.aiOutputUsdPerM !== 3) return data;
+  const { aiInputUsdPerM: _in, aiOutputUsdPerM: _out, ...rest } = data;
+  return rest;
+}
+
 async function getPlatformConfig() {
   try {
     const row = await prisma.platformConfig.findUnique({ where: { id: 'default' } });
-    return { ...DEFAULT_CONFIG, ...(row?.data || {}) };
+    const config = { ...DEFAULT_CONFIG, ...withoutOldPrices(row?.data || {}) };
+    return { ...config, plans: config.plans.map(withEssays) };
   } catch (err) {
     if (!isMissingTable(err)) throw err;
     console.warn('PlatformConfig table is missing, run: npx prisma db push');
@@ -45,12 +57,16 @@ function configError(message) {
   return err;
 }
 
+const parseEssays = (value) => parseNumber('حد المقالي', 0, 100000, true)(value);
+
 function parsePlans(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 8) {
     throw configError('لازم تحدد من باقة واحدة لحد 8 باقات');
   }
   const plans = value
-    .map(p => ({ students: Number(p?.students), price: Number(p?.price) }))
+    .map(p => ({ students: Number(p?.students), price: Number(p?.price), essays: p?.essays }))
+    .map(withEssays)
+    .map(p => ({ ...p, essays: parseEssays(p.essays) }))
     .sort((a, b) => a.students - b.students);
   plans.forEach((p, i) => {
     if (!Number.isInteger(p.students) || p.students < 1 || !Number.isFinite(p.price) || p.price <= 0) {
@@ -91,6 +107,7 @@ const PARSERS = {
   plans: parsePlans,
   freeStudents: parseNumber('طلاب الباقة المجانية', 1, 1000, true),
   freePapers: parseNumber('ورق الباقة المجانية', 1, 10000, true),
+  freeEssays: parseNumber('مقالي الباقة المجانية', 0, 10000, true),
   aiMonthlyLimit: parseNumber('حد الـ AI الشهري', 0, 1000, true),
   pilotMode: (v) => v === true,
   aiInputUsdPerM: parseNumber('سعر الإدخال', 0, 1000),

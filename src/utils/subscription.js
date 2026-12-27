@@ -110,6 +110,17 @@ function studentLimitOf(teacher, config) {
   return isOnFreePlan(teacher) ? config.freeStudents : teacher.studentLimit || DEFAULT_STUDENT_LIMIT;
 }
 
+// حد المقالي الشهري من باقة المعلم. السعة اللي مش مطابقة لباقة (شهر مجاني قديم أو سعة خاصة)
+// بتاخد حد أصغر باقة تكفيها، ولو أكبر من كل الباقات بتاخد بنفس نسبة أكبر باقة
+function essayLimitOf(teacher, config) {
+  if (isOnFreePlan(teacher)) return config.freeEssays;
+  const students = studentLimitOf(teacher, config);
+  const plan = config.plans.find(p => p.students >= students);
+  if (plan) return plan.essays;
+  const biggest = config.plans[config.plans.length - 1];
+  return Math.round((biggest.essays / biggest.students) * students);
+}
+
 async function getStudentLimit(teacher) {
   return studentLimitOf(teacher, await getPlatformConfig());
 }
@@ -212,6 +223,7 @@ module.exports = {
   isSubscriptionExpired,
   isOnFreePlan,
   studentLimitOf,
+  essayLimitOf,
   getStudentLimit,
   countPapersThisMonth,
   getSubscriptionState,

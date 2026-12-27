@@ -1,37 +1,23 @@
 const multer = require('multer');
 const path = require('path');
-const fs = require('fs');
+const { fileError } = require('../utils/files');
 
-const uploadDir = path.join(__dirname, '../../uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+// Vercel مابيقبلش طلب أكبر من 4.5 ميجا، والملفات بتفضل في الذاكرة لأن القرص هناك للقراءة بس
+const MAX_BYTES = 4 * 1024 * 1024;
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    const ext = path.extname(file.originalname);
-    cb(null, 'exam-' + uniqueSuffix + ext);
+const IMAGES = ['.png', '.jpg', '.jpeg', '.webp'];
+const SHEETS = ['.xlsx', '.xls', '.csv'];
+
+const uploader = (allowed, message) => multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_BYTES, fieldSize: MAX_BYTES },
+  fileFilter: (req, file, cb) => {
+    const ok = allowed.includes(path.extname(file.originalname).toLowerCase());
+    cb(ok ? null : fileError(message), ok);
   }
 });
 
-const fileFilter = (req, file, cb) => {
-  const allowed = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.xlsx', '.xls', '.csv'];
-  const ext = path.extname(file.originalname).toLowerCase();
-  if (allowed.includes(ext)) {
-    cb(null, true);
-  } else {
-    cb(new Error('الملف غير مدعوم، يرجى رفع PDF أو صورة (PNG/JPG) أو ملف إكسل (XLSX/CSV)'), false);
-  }
+module.exports = {
+  uploadImage: uploader(IMAGES, 'الملف ده مش صورة. ارفع صورة JPG أو PNG.'),
+  uploadSheet: uploader(SHEETS, 'ارفع ملف Excel (xlsx) أو csv.')
 };
-
-const upload = multer({
-  storage,
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
-  fileFilter
-});
-
-module.exports = upload;

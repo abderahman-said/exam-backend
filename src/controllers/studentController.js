@@ -3,7 +3,6 @@ const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
 const { isEntryClosed, answersVisibility } = require('../utils/examSchedule');
 const { 
   generateAIExplanation, 
-  gradeEssayWithVision, 
   chatWithAITutor, 
   updateApiKeyConfig, 
   getAIConfigStatus 

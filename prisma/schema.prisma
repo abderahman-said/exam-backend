@@ -41,6 +41,8 @@ model Teacher {
   groups               Group[]
   exams                Exam[]
   payments             SubscriptionPayment[]
+  studentPayments      StudentPayment[]
+  files          UploadedFile[]
   createdAt            DateTime              @default(now())
 }
 
@@ -59,6 +61,64 @@ model SubscriptionPayment {
   createdAt      DateTime  @default(now())
 
   teacher        Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  receipt        PaymentReceipt?
+}
+
+// مصاريف الطالب الشهرية للمعلم. بتفضل في حسابات المعلم حتى لو الطالب اتحذف
+model StudentPayment {
+  id             String    @id @default(uuid())
+  teacherId      String
+  studentId      String?
+  studentName    String
+  groupName      String
+  month          String    // "2027-01"
+  amount         Float
+  method         String    // "INSTAPAY", "VODAFONE_CASH", أو بتسجيل المعلم: "CASH", "EXEMPT"
+  transactionRef String?
+  status         String    @default("PENDING") // "PENDING", "APPROVED", "REJECTED"
+  note           String?   // سبب الرفض، بيظهر للطالب
+  reviewedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  teacher        Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  student        Student?  @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  receipt        PaymentReceipt?
+
+  @@index([teacherId, month])
+  @@index([studentId, month])
+}
+
+// صورة إيصال التحويل: لدفعة اشتراك معلم أو لمصاريف طالب
+model PaymentReceipt {
+  id                    String   @id @default(uuid())
+  image                 Bytes
+  hash                  String   // لاكتشاف نفس الإيصال لو اتبعت مرتين
+  subscriptionPaymentId String?  @unique
+  studentPaymentId      String?  @unique
+  createdAt             DateTime @default(now())
+
+  subscriptionPayment   SubscriptionPayment? @relation(fields: [subscriptionPaymentId], references: [id], onDelete: Cascade)
+  studentPayment        StudentPayment?      @relation(fields: [studentPaymentId], references: [id], onDelete: Cascade)
+
+  @@index([hash])
+}
+
+// صورة مرفوعة: صفحة من ورقة امتحان، أو رسمة سؤال، أو إجابة طالب. رابطها /uploads/<id>
+model UploadedFile {
+  id        String   @id @default(uuid())
+  data      Bytes
+  mimeType  String
+  teacherId String?  // صاحب الورقة أو الرسمة. الامتحان المتكرر بيستخدم نفس الصور
+  paperId   String?  // معرّف أول صفحة في الورقة
+  page      Int?
+  attemptId String?  // إجابة طالب، بتتحذف مع المحاولة
+  createdAt DateTime @default(now())
+
+  teacher   Teacher?     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  attempt   ExamAttempt? @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@index([paperId])
+  @@index([attemptId])
 }
 
 // إعدادات النظام والمنصة العامة (حسابات تحصيل المنصة ونسبة العمولة)
@@ -96,6 +156,7 @@ model Student {
   
   group        Group         @relation(fields: [groupId], references: [id], onDelete: Cascade)
   attempts     ExamAttempt[]
+  payments     StudentPayment[]
   createdAt    DateTime      @default(now())
 }
 
@@ -170,6 +231,7 @@ model ExamAttempt {
   exam           Exam            @relation(fields: [examId], references: [id], onDelete: Cascade)
   student        Student?        @relation(fields: [studentId], references: [id], onDelete: SetNull)
   answers        StudentAnswer[]
+  images         UploadedFile[]
 }
 
 // إجابة الطالب على كل سؤال

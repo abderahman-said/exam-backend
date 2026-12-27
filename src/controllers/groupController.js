@@ -1,11 +1,9 @@
 const prisma = require('../prisma');
 const bcrypt = require('bcryptjs');
-const fs = require('fs');
-const path = require('path');
-const ExcelJS = require('exceljs');
 const { extractStudentsFromPaperImage } = require('../services/aiTutorService');
 const { AI_KIND, trackAI } = require('../utils/aiUsage');
 const { getStudentLimit } = require('../utils/subscription');
+const { readStudentSheet } = require('../utils/studentSheet');
 
 // جلب معلومات المجموعة العامة لصفحة تسجيل الطالب الذاتية (بدون تسجيل دخول)
 exports.publicGetGroupInfo = async (req, res) => {
@@ -488,64 +486,7 @@ exports.importStudentsExcel = async (req, res) => {
       return res.status(403).json({ error: 'غير مصرح بالإضافة لهذه المجموعة' });
     }
 
-    const workbook = new ExcelJS.Workbook();
-    if (req.file.originalname.toLowerCase().endsWith('.csv')) {
-      await workbook.csv.readFile(req.file.path);
-    } else {
-      await workbook.xlsx.readFile(req.file.path);
-    }
-
-    const worksheet = workbook.worksheets[0];
-    if (!worksheet) {
-      return res.status(400).json({ error: 'الملف فارغ أو لا يحتوي على أوراق عمل' });
-    }
-
-    const students = [];
-    let nameColIndex = 1;
-    let parentPhoneColIndex = 2;
-    let studentPhoneColIndex = 3;
-
-    // فحص الترويسة في أول صفين
-    const checkRowForHeaders = (row) => {
-      row.eachCell((cell, colNumber) => {
-        const val = String(cell.value || '').toLowerCase().trim();
-        if (/اسم|طالب|name/i.test(val)) nameColIndex = colNumber;
-        if (/ولي|parent|موبايل|هاتف|phone/i.test(val)) parentPhoneColIndex = colNumber;
-        if (/طالب.*هاتف|هاتف.*طالب|student.*phone/i.test(val)) studentPhoneColIndex = colNumber;
-      });
-    };
-
-    checkRowForHeaders(worksheet.getRow(1));
-
-    worksheet.eachRow((row, rowNumber) => {
-      if (rowNumber === 1) return; // تخطي الترويسة
-      const nameVal = row.getCell(nameColIndex)?.value;
-      const parentPhoneVal = row.getCell(parentPhoneColIndex)?.value;
-      const studentPhoneVal = row.getCell(studentPhoneColIndex)?.value;
-
-      const name = nameVal ? String(nameVal).trim() : '';
-      let parentPhone = parentPhoneVal ? String(parentPhoneVal).trim() : '';
-      let studentPhone = studentPhoneVal ? String(studentPhoneVal).trim() : '';
-
-      parentPhone = parentPhone.replace(/[^0-9]/g, '');
-      studentPhone = studentPhone.replace(/[^0-9]/g, '');
-
-      if (name && (parentPhone || studentPhone)) {
-        students.push({
-          name,
-          parentPhone: parentPhone || studentPhone,
-          studentPhone: studentPhone || ''
-        });
-      }
-    });
-
-    try { fs.unlinkSync(req.file.path); } catch (e) {}
-
-    if (students.length === 0) {
-      return res.status(400).json({
-        error: 'لم يتم العثور على بيانات طلاب صالحة في ملف الإكسل. يرجى التأكد من احتواء الملف على أعمدة الاسم ورقم الهاتف.'
-      });
-    }
+    const students = await readStudentSheet(req.file);
 
     // فحص الرصيد المتبقي
     const teacher = await prisma.teacher.findUnique({
@@ -570,31 +511,22 @@ exports.importStudentsExcel = async (req, res) => {
     }
 
     const defaultPassHash = await bcrypt.hash('123456', 10);
-    const created = [];
-
-    for (const s of students) {
-      const student = await prisma.student.create({
-        data: {
-          name: s.name,
-          parentPhone: s.parentPhone,
-          studentPhone: s.studentPhone,
-          phone: s.studentPhone || s.parentPhone,
-          passwordHash: defaultPassHash,
-          groupId,
-          status: 'APPROVED'
-        }
-      });
-      created.push(student);
-    }
-
-    return res.status(201).json({
-      message: `تم استيراد ${created.length} طالب بنجاح من ملف الإكسل!`,
-      count: created.length,
-      students: created
+    // كلهم مرة واحدة: لو حصلت مشكلة مايتضافش نصهم بس
+    const { count } = await prisma.student.createMany({
+      data: students.map(s => ({
+        ...s,
+        phone: s.studentPhone || s.parentPhone,
+        passwordHash: defaultPassHash,
+        groupId,
+        status: 'APPROVED'
+      }))
     });
+
+    return res.status(201).json({ message: `تم استيراد ${count} طالب بنجاح من ملف الإكسل!`, count });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('Import excel error:', err);
-    return res.status(500).json({ error: 'فشل استيراد ملف الإكسل: ' + err.message });
+    return res.status(500).json({ error: 'حصلت مشكلة والطلاب مااتضافوش. جرّب تاني بعد شوية.' });
   }
 };
 
@@ -613,11 +545,8 @@ exports.aiExtractStudents = async (req, res) => {
       return res.status(403).json({ error: 'غير مصرح' });
     }
 
-    const imageBuffer = fs.readFileSync(req.file.path);
-    const imageBase64 = imageBuffer.toString('base64');
+    const imageBase64 = req.file.buffer.toString('base64');
     const imageMimeType = req.file.mimetype || 'image/jpeg';
-
-    try { fs.unlinkSync(req.file.path); } catch (e) {}
 
     const result = await trackAI(
       { kind: AI_KIND.EXTRACT, teacherId: req.user.id },

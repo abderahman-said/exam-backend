@@ -12,6 +12,7 @@ router.get('/teachers', adminController.getAllTeachers);
 router.post('/teachers/:id/activate', adminController.activatePlan);
 router.get('/pilot', adminController.getPilotMetrics);
 router.get('/payments', adminController.getSubscriptionPayments);
+router.get('/payments/:id/receipt', adminController.getPaymentReceipt);
 router.patch('/payments/:id/status', adminController.updatePaymentStatus);
 router.get('/settings', adminController.getPlatformSettings);
 router.put('/settings', adminController.updatePlatformSettings);
