@@ -6,6 +6,7 @@ const { requireStudent, requireAdmin } = require('../middlewares/auth');
 
 router.post('/login', studentController.studentLogin);
 router.get('/dashboard', requireStudent, studentController.getStudentDashboard);
+router.get('/results/:attemptId', requireStudent, studentController.getMyResult);
 router.get('/payments', requireStudent, studentPaymentController.getMyPayments);
 router.post('/payments', requireStudent, studentPaymentController.submitMyPayment);
 router.get('/payments/:id/receipt', requireStudent, studentPaymentController.getMyReceipt);

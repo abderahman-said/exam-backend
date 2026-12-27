@@ -2,6 +2,8 @@ const prisma = require('../prisma');
 const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
 const { isEntryClosed, answersVisibility } = require('../utils/examSchedule');
 const { hasNoGrade, gradingState } = require('../utils/gradingState');
+const { findMemberships, findOwnAttempts } = require('../utils/studentIdentity');
+const { reviewItem } = require('../utils/answerReview');
 const { 
   generateAIExplanation, 
   chatWithAITutor, 
@@ -18,27 +20,6 @@ function cleanPhone(phone) {
     cleaned = '0' + cleaned.substring(4);
   }
   return cleaned;
-}
-
-// توليد جميع صيغ رقم الهاتف المحتملة لمطابقة تامة
-function getPhoneVariants(phone) {
-  if (!phone) return [];
-  const raw = String(phone).trim();
-  const digits = raw.replace(/[^0-9]/g, '');
-  let standard = digits;
-  if (digits.startsWith('20') && digits.length === 12) {
-    standard = '0' + digits.substring(2);
-  } else if (digits.startsWith('0020') && digits.length === 14) {
-    standard = '0' + digits.substring(4);
-  }
-  const variants = new Set([raw, digits, standard]);
-  if (standard.startsWith('0') && standard.length === 11) {
-    variants.add(standard.substring(1));
-    variants.add('20' + standard.substring(1));
-    variants.add('+20' + standard.substring(1));
-    variants.add('0020' + standard.substring(1));
-  }
-  return [...variants].filter(Boolean);
 }
 
 const { getPlatformConfig } = require('../utils/platformConfig');
@@ -111,160 +92,96 @@ function checkAndIncrementAIQuota(identifier, maxPerDay = 30) {
 // تسجيل دخول الطالب: نفس منطق /api/auth/student/login (كلمة مرور إلزامية ومنع الطلبات المعلقة)
 exports.studentLogin = require('./authController').studentLogin;
 
+const ATTEMPT_EXAM = {
+  id: true, title: true, type: true, totalDegree: true, teacherId: true, endsAt: true, showAnswers: true,
+  teacher: { select: { name: true, centerName: true } },
+  groups: { include: { group: { select: { subject: true, name: true } } } }
+};
+
+// نتيجة امتحان واحد: كل سؤال وإجابة الطالب عليه، ومعاها التصحيح لو ميعاد ظهور الإجابات جه
+exports.getMyResult = async (req, res) => {
+  try {
+    const student = await prisma.student.findUnique({ where: { id: req.user.id }, include: { group: true } });
+    if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+
+    const [attempt] = await findOwnAttempts(student, await findMemberships(student, { group: true }), {
+      attemptId: req.params.attemptId,
+      include: {
+        exam: { select: { ...ATTEMPT_EXAM, questions: { orderBy: { questionIndex: 'asc' } } } },
+        answers: true
+      }
+    });
+    if (!attempt || !attempt.isCompleted) return res.status(404).json({ error: 'النتيجة دي مش موجودة في حسابك' });
+
+    const { visible, at } = answersVisibility(attempt.exam);
+    const answers = new Map(attempt.answers.map(a => [a.questionId, a]));
+    return res.json({
+      result: {
+        attemptId: attempt.id,
+        examTitle: attempt.exam.title,
+        teacherName: attempt.exam.teacher?.name || '',
+        submittedAt: attempt.submittedAt,
+        score: attempt.score,
+        totalDegree: attempt.totalDegree,
+        percentage: attempt.totalDegree > 0 ? Math.round((attempt.score / attempt.totalDegree) * 100) : 0,
+        ...gradingState(attempt, attempt.answers),
+        answersHidden: !visible,
+        answersAt: at,
+        questions: attempt.exam.questions.map(q => reviewItem(q, answers.get(q.id), visible))
+      }
+    });
+  } catch (err) {
+    console.error('Student result error:', err);
+    return res.status(500).json({ error: 'النتيجة ماظهرتش. جرّب تاني.' });
+  }
+};
+
 // لوحة تحكم الطالب الكاملة (الامتحانات المتاحة، النتائج، وبنك الأخطاء للمراجعة)
 exports.getStudentDashboard = async (req, res) => {
   try {
     const studentId = req.user.id;
-    const student = await prisma.student.findUnique({
-      where: { id: studentId },
-      include: {
-        group: {
-          include: {
-            teacher: {
-              select: { 
-                id: true,
-                name: true, 
-                centerName: true, 
-                phone: true,
-                vodafoneCash: true,
-                instapayHandle: true,
-                paymentInstructions: true,
-                pricePerStudent: true
-              }
-            },
-            exams: {
-              include: {
-                exam: {
-                  include: {
-                    accessCodes: { where: generalCodeWhere, take: 1 },
-                    _count: { select: { questions: true } }
-                  }
+    const membershipInclude = {
+      group: {
+        include: {
+          teacher: {
+            select: {
+              id: true, name: true, centerName: true, phone: true,
+              vodafoneCash: true, instapayHandle: true, paymentInstructions: true, pricePerStudent: true
+            }
+          },
+          exams: {
+            include: {
+              exam: {
+                include: {
+                  accessCodes: { where: generalCodeWhere, take: 1 },
+                  _count: { select: { questions: true } }
                 }
               }
             }
           }
-        },
-        attempts: {
-          orderBy: { startedAt: 'desc' },
-          include: {
-            exam: {
-              select: { id: true, title: true, type: true, totalDegree: true }
-            },
-            answers: {
-              include: { question: true }
-            }
-          }
         }
       }
-    });
+    };
+    const student = await prisma.student.findUnique({ where: { id: studentId }, include: membershipInclude });
 
     if (!student) {
       return res.status(404).json({ error: 'الطالب غير موجود' });
     }
 
-    // جلب كل المجموعات والامتحانات التي ينتمي لها الطالب لدى مختلف المعلمين (Multi-Teacher & Multi-Subject)
-    const searchConditions = [{ id: studentId }, { parentPhone: student.parentPhone }];
-    if (student.studentPhone) searchConditions.push({ studentPhone: student.studentPhone });
-    if (student.phone) searchConditions.push({ phone: student.phone });
-
-    const matchingStudents = await prisma.student.findMany({
-      where: { OR: searchConditions },
+    // نفس الطالب عند كل مدرسينه. إخواته على نفس الرقم مش منهم
+    const matchingStudents = await findMemberships(student, membershipInclude);
+    const allAttempts = await findOwnAttempts(student, matchingStudents, {
       include: {
-        group: {
-          include: {
-            teacher: {
-              select: { 
-                id: true,
-                name: true, 
-                centerName: true, 
-                phone: true,
-                vodafoneCash: true,
-                instapayHandle: true,
-                paymentInstructions: true,
-                pricePerStudent: true
-              }
-            },
-            exams: {
-              include: {
-                exam: {
-                  include: {
-                    accessCodes: { where: generalCodeWhere, take: 1 },
-                    _count: { select: { questions: true } }
-                  }
-                }
-              }
-            }
-          }
-        },
-        attempts: {
-          orderBy: { startedAt: 'desc' },
-          include: {
-            exam: {
-              select: { id: true, title: true, type: true, totalDegree: true }
-            },
-            answers: {
-              include: { question: true }
-            }
-          }
-        }
+        exam: { select: ATTEMPT_EXAM },
+        answers: { include: { question: true } }
       }
     });
 
-    // تجميع كافة أرقام هواتف الطالب وصيغها الشائعة (+20, 010, إلخ)
-    const allPhones = new Set();
-    [student.phone, student.parentPhone, student.studentPhone].forEach(p => {
-      getPhoneVariants(p).forEach(v => allPhones.add(v));
-    });
-    const phoneList = [...allPhones];
-
-    // ربط أي محاولات سابقة مجهولة الهوية بنفس رقم الهاتف أو الاسم بحساب الطالب أولاً
-    if (phoneList.length > 0 || student.name) {
-      await prisma.examAttempt.updateMany({
-        where: {
-          studentId: null,
-          OR: [
-            ...(phoneList.length > 0 ? [{ parentPhone: { in: phoneList } }] : []),
-            ...(student.name ? [{ studentName: { equals: student.name.trim(), mode: 'insensitive' } }] : [])
-          ]
-        },
-        data: {
-          studentId: student.id
-        }
-      });
+    // ورق اتصحّح قبل ما الطالب يبقى ليه حساب: بنربطه بيه
+    const unlinked = allAttempts.filter(a => !a.studentId).map(a => a.id);
+    if (unlinked.length > 0) {
+      await prisma.examAttempt.updateMany({ where: { id: { in: unlinked }, studentId: null }, data: { studentId: student.id } });
     }
-
-    // جلب كل محاولات الطالب المباشرة (عبر studentId أو أرقام الهواتف أو الاسم)
-    const allStudentIds = matchingStudents.map(ms => ms.id);
-    if (!allStudentIds.includes(student.id)) allStudentIds.push(student.id);
-
-    const allAttempts = await prisma.examAttempt.findMany({
-      where: {
-        OR: [
-          { studentId: { in: allStudentIds } },
-          ...(phoneList.length > 0 ? [{ parentPhone: { in: phoneList } }] : []),
-          { studentName: { equals: student.name.trim(), mode: 'insensitive' } }
-        ]
-      },
-      include: {
-        exam: {
-          select: {
-            id: true,
-            title: true,
-            type: true,
-            totalDegree: true,
-            teacherId: true,
-            endsAt: true,
-            showAnswers: true,
-            teacher: { select: { name: true, centerName: true } },
-            groups: { include: { group: { select: { subject: true, name: true } } } }
-          }
-        },
-        answers: {
-          include: { question: true }
-        }
-      },
-      orderBy: { startedAt: 'desc' }
-    });
 
     const completedExamIds = new Set(allAttempts.filter(a => a.isCompleted).map(a => a.examId));
     
@@ -290,6 +207,7 @@ exports.getStudentDashboard = async (req, res) => {
                 id: ge.exam.id,
                 title: ge.exam.title,
                 durationMins: ge.exam.durationMins,
+                startsAt: ge.exam.startsAt,
                 endsAt: ge.exam.endsAt,
                 totalDegree: ge.exam.totalDegree,
                 type: ge.exam.type,
@@ -331,6 +249,7 @@ exports.getStudentDashboard = async (req, res) => {
             id: ex.id,
             title: ex.title,
             durationMins: ex.durationMins,
+            startsAt: ex.startsAt,
             endsAt: ex.endsAt,
             totalDegree: ex.totalDegree,
             type: ex.type,
@@ -410,42 +329,12 @@ exports.getStudentDashboard = async (req, res) => {
         attempt.answers.forEach(ans => {
           // اللي لسه ماتصحّحتش مش غلط
           if (!ans.isCorrect && !hasNoGrade(ans) && ans.question) {
-            let cleanQuestionText = ans.question.text;
-            let qType = 'MCQ';
-            let imageUrl = null;
-            let options = null;
-
-            if (cleanQuestionText && cleanQuestionText.startsWith('{')) {
-              try {
-                const parsed = JSON.parse(cleanQuestionText);
-                cleanQuestionText = parsed.question || cleanQuestionText;
-                qType = parsed.type || 'MCQ';
-                imageUrl = parsed.imageUrl || parsed.diagramUrl || null;
-                options = parsed.options || null;
-              } catch (e) {}
-            }
-
             errorBank.push({
-              id: ans.id,
+              ...reviewItem(ans.question, ans, true),
               examId: attempt.examId,
               examTitle: attempt.exam?.title || 'امتحان',
               subject: attemptSubject,
               teacherName: attempt.exam?.teacher?.name || 'المعلم',
-              questionIndex: ans.question.questionIndex,
-              questionText: cleanQuestionText,
-              questionType: qType,
-              imageUrl,
-              options,
-              studentAnswer: ans.answerGiven,
-              hasAnswerPhoto: Boolean(ans.answerImageUrl),
-              correctAnswer: ans.question.correctAnswer,
-              explanation: ans.question.explanation || 'راجع هذا المفهوم مع معلمك',
-              degree: ans.question.degree,
-              degreeEarned: ans.degreeEarned || 0,
-              needsReview: ans.needsReview || false,
-              appealStatus: ans.appealStatus || 'NONE',
-              appealNote: ans.appealNote || null,
-              teacherFeedback: ans.teacherFeedback || null,
               submittedAt: attempt.submittedAt
             });
           }
@@ -500,6 +389,7 @@ exports.getStudentDashboard = async (req, res) => {
         averagePercentage: gradedExams.length > 0
           ? Math.round(gradedExams.reduce((s, e) => s + e.percentage, 0) / gradedExams.length)
           : 0,
+        gradedExams: gradedExams.length, // صفر: لسه مفيش درجة كاملة، فالمتوسط مالوش معنى
         totalErrorsToRevise: errorBank.length
       }
     });
@@ -679,7 +569,9 @@ exports.submitAnswerAppeal = async (req, res) => {
       return res.status(404).json({ error: 'إجابة السؤال غير موجودة' });
     }
 
-    if (answer.attempt.studentId && answer.attempt.studentId !== studentId) {
+    const student = await prisma.student.findUnique({ where: { id: studentId }, include: { group: true } });
+    const own = student ? await findOwnAttempts(student, await findMemberships(student, { group: true }), { attemptId: answer.attemptId }) : [];
+    if (own.length === 0) {
       return res.status(403).json({ error: 'غير مصرح بطلب تظلم لهذه الإجابة' });
     }
 
