@@ -1,8 +1,8 @@
 // تصحيح إجابات امتحان كامل: اللي بيتقارن مباشرة بيتصحّح فوراً، والباقي بيروح للذكاء الاصطناعي
 const prisma = require('../prisma');
 const { readImage } = require('../utils/files');
-const { MATCH, matchFillBlank, matchChoice } = require('../utils/answerMatch');
-const { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, REVIEW } = require('./answerGrader');
+const { matchChoice } = require('../utils/answerMatch');
+const { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, gradeShortDirectly, REVIEW } = require('./answerGrader');
 const { isConfigured } = require('./gemini');
 const { trackEssays } = require('../utils/aiUsage');
 
@@ -38,12 +38,13 @@ const result = (degreeEarned, isCorrect, aiFeedback = null, reviewReason = null)
   degreeEarned, isCorrect, aiFeedback, needsReview: Boolean(reviewReason), reviewReason
 });
 
+const shortResult = (question, g) => result(roundScore(g.share * question.degree), g.isCorrect, g.note || null, g.reviewReason);
+
 /** التصحيح الأكيد من غير ذكاء اصطناعي. null: الإجابة دي محتاجة تصحيح تاني */
 function gradeDirectly(question, answerGiven, hasImage) {
   if (question.type === 'FILL_BLANK') {
-    const match = matchFillBlank(answerGiven, question.key, question.text);
-    if (match === MATCH.UNSURE) return null;
-    return match === MATCH.RIGHT ? result(question.degree, true, 'مطابقة للإجابة النموذجية') : result(0, false);
+    const graded = gradeShortDirectly({ questionText: question.text, correctAnswer: question.key, studentAnswer: answerGiven });
+    return graded && shortResult(question, graded);
   }
   if (question.type === 'ESSAY') {
     if (!answerGiven && !hasImage) return result(0, false, 'الطالب ساب السؤال فاضي');
@@ -119,12 +120,13 @@ async function gradeOpenAnswers(entries, { examId, subject, deadline, track, onG
     const CHUNK = 15;
     for (let i = 0; i < short.length; i += CHUNK) {
       const chunk = short.slice(i, i + CHUNK);
-      const graded = await track(() => gradeShortAnswers(
-        chunk.map(e => ({ questionText: e.question.text, correctAnswer: e.question.key, studentAnswer: e.answerGiven })),
+      const graded = await track(async () => gradeShortAnswers(
+        await Promise.all(chunk.map(async e => ({
+          questionText: e.question.text, correctAnswer: e.question.key, studentAnswer: e.answerGiven, figure: await readImage(e.question.figureUrl)
+        }))),
         { subject, deadline }
       ));
-      await Promise.all(graded.map((g, k) => onGraded(chunk[k].id,
-        result(g.isCorrect ? chunk[k].question.degree : 0, g.isCorrect, g.note || null, g.reviewReason))));
+      await Promise.all(graded.map((g, k) => onGraded(chunk[k].id, shortResult(chunk[k].question, g))));
     }
   };
 

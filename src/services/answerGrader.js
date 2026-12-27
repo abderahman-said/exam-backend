@@ -1,7 +1,9 @@
 // تصحيح المقالي و«أكمل» والتأكد من مفتاح الحل.
 // القاعدة في الملف ده كله: لو مش متأكدين، الإجابة تروح للمدرس بسبب واضح، ومفيش درجة بتتخمّن
-const { askGemini, textPart, imagePart, FIRST_LOOK, SECOND_LOOK } = require('./gemini');
-const { MATCH, matchShortAnswer, matchFillBlank, blankKeys, matchChoice, normalize, compact } = require('../utils/answerMatch');
+const { askGemini, textPart, imagePart, FIRST_LOOK, SECOND_LOOK, THIRD_LOOK } = require('./gemini');
+const {
+  MATCH, matchFillBlank, matchBlanks, blankKeys, requiredParts, matchChoice, hasOppositeWord, looksLikeTypo, isNoAnswer, normalize, compact
+} = require('../utils/answerMatch');
 
 const REVIEW = {
   UNAVAILABLE: 'التصحيح التلقائي كان واقف، صحّحها بنفسك',
@@ -9,7 +11,7 @@ const REVIEW = {
   UNREADABLE: 'الصورة مش مقروءة، بص عليها بنفسك',
   UNSURE: 'التصحيح التلقائي مش متأكد',
   NO_MODEL: 'السؤال من غير إجابة نموذجية، راجع الدرجة المقترحة',
-  SOME_BLANKS: 'جزء من الفراغات صح، حدّد الدرجة'
+  SOME_BLANKS: 'جزء من الإجابة صح، حدّد الدرجة'
 };
 
 const MAX_ANSWER_CHARS = 8000;
@@ -28,7 +30,8 @@ const RUBRIC_SYSTEM = `أنت مدرس مصري خبير بتجهّز توزيع
 2. قسّم درجة السؤال على العناصر المطلوبة في الإجابة النموذجية (من عنصر لـ 6 عناصر). مجموع marks لازم يساوي maxDegree بالظبط، بأنصاف أو أرباع درجات.
 3. لو المدرس كاتب الدرجات جوه الإجابة النموذجية، امشي عليها.
 4. اكتب بس اللي السؤال طالبه. ماتضيفش عنصر مش في الإجابة النموذجية.
-5. في المسائل: افصل القانون عن التعويض عن الناتج والوحدة. لو السؤال بيطلب عدد معيّن (اذكر سببين)، كل واحد عنصر.
+5. في المسائل: افصل القانون عن التعويض عن الناتج والوحدة. لو السؤال بيطلب عدد معيّن (اذكر سببين)، العناصر على العدد المطلوب بالظبط، كل واحد عنصر. ولو الإجابة النموذجية فيها أكتر من المطلوب، اكتب في كل عنصر «واحد من:» وكل البدايل المقبولة.
+   اكتب في كل عنصر المعلومة نفسها بأرقامها ووحدتها، مش وصف عام زي «ذكر السبب».
 6. modelProblem: لو الإجابة النموذجية فيها غلط علمي أو حسابي أكيد، اكتبه في سطر واحد بالعامية المصرية. لو سليمة أو مش متأكد، سيبها فاضية.`;
 
 // رد فيه عنصر لكل سؤال
@@ -115,11 +118,11 @@ const ESSAY_SYSTEM = `أنت مصحّح امتحانات مصري دقيق وع�
 items فيها إجابات طالب واحد. صحّح كل سؤال لوحده على إجابته هو وصورته هو بس، وترد على كل id مرة واحدة. ماتاخدش كلام من إجابة سؤال لسؤال تاني.
 في كل سؤال، صحّح كل عنصر في rubric لوحده:
 1. لو السؤال ليه صورة إجابة، اكتب في transcription كل اللي الطالب كتبه بالحرف زي ما هو بأخطائه، من غير ما تصلّح أو تكمّل. الكلام المشطوب مايتحسبش. لو أغلب الإجابة مش مقروء، readable = false. من غير صورة، سيب transcription فاضية وreadable = true.
-2. قارن بالمعنى مش بالألفاظ: مرادفات، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة.
-3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة. لو المعنى معكوس العنصر NONE.
-4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس.
-5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة.
-6. status: FULL العنصر كامل وصح، PARTIAL جزء منه، NONE مش موجود أو غلط. awarded درجة العنصر.
+2. قارن بالمعنى مش بالألفاظ: مرادفات، وعامية، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة. لو الطالب كتب معلومة صح علمياً وبتجاوب السؤال بس مش في الإجابة النموذجية، احسبها وخلّي confidence = MEDIUM.
+3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة، والمصطلحات القريبة في الكتابة (ميتوزي وميوزي، كبريتات وكبريتيد). لو المعنى معكوس العنصر NONE. كلام عام من غير المعلومة المطلوبة مش إجابة.
+4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس. لو كتب الناتج الصح من غير خطوات، ياخد درجة الناتج بس. ولو الناتج طلع صح بالصدفة من قانون غلط، درجة الناتج NONE.
+5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. وفي «واحد من:» البديل الواحد يتحسب مرة واحدة.
+6. status: FULL العنصر كامل وصح، PARTIAL جزء منه صح (نص درجة العنصر في العادي)، NONE مش موجود أو غلط. awarded درجة العنصر.
 7. evidence: الجملة اللي اعتمدت عليها منسوخة بالحرف من كلام الطالب. لو NONE سيبها فاضية.
 8. note: لو العنصر مش كامل، اكتب للطالب الغلط أو الناقص في جملة قصيرة بالعامية المصرية.
 9. confidence: HIGH لو مدرس تاني هيدّي نفس الدرجة بالظبط، MEDIUM لو ممكن يختلف في جزء بسيط، LOW لو الخط أو المعنى محتمل أكتر من تفسير.
@@ -160,7 +163,7 @@ function readEssayMarks(result, { rubric, typed, image }, model) {
     // ادّى درجة على كلام الطالب ماكتبوش
     const evidence = plain(mark.evidence);
     if (awarded > 0 && (!evidence || !source.includes(evidence))) evidenceFound = false;
-    return { requirement: point.requirement, marks: point.marks, awarded, note: String(mark.note || '').trim() };
+    return { requirement: point.requirement, marks: point.marks, awarded, note: String(mark.note || '').trim(), evidence: String(mark.evidence || '') };
   });
   return {
     points,
@@ -174,13 +177,31 @@ function readEssayMarks(result, { rubric, typed, image }, model) {
 }
 
 // اختلاف بسيط بين المراجعتين مابيوقفش الدرجة: لحد 10% من السؤال، وبحد أقصى نص درجة
-const closeScores = (a, b, maxDegree) => Math.abs(a - b) <= Math.min(0.5, maxDegree * 0.1) + 1e-9;
+const close = (a, b, maxDegree) => Math.abs(a - b) <= Math.min(0.5, maxDegree * 0.1) + 1e-9;
+// بنقارن كل عنصر لوحده: ممكن المجموع يطلع واحد، وكل مراجعة مدّية الدرجة على حاجة مختلفة
+const sameMarks = (first, second, maxDegree) => close(first.score, second.score, maxDegree)
+  && first.points.every((p, i) => close(p.awarded, second.points[i].awarded, maxDegree));
+
+const numbersIn = (text) => (normalize(text).match(/\d+(?:\.\d+)?/g) || []).map(Number);
+
+/** درجة كاملة شكلها مش مظبوط: عكس المطلوب، أو من غير الرقم المطلوب، أو نفس الجملة خدت درجتين. بتتراجع مرة تانية */
+function looksOff(marks, { typed }) {
+  const written = `${typed} ${marks.transcription}`;
+  const numbers = numbersIn(written);
+  const proofs = marks.points.map(p => plain(p.evidence)).filter(Boolean);
+  return new Set(proofs).size < proofs.length || marks.points.some(p => {
+    if (!p.awarded) return false;
+    const wanted = numbersIn(p.requirement);
+    return hasOppositeWord(p.requirement, p.evidence)
+      || (wanted.length > 0 && !wanted.some(n => numbers.some(m => Math.abs(n - m) <= 0.02 * Math.abs(n))));
+  });
+}
 
 function essayResult(marks, maxDegree, reviewReason = null) {
   const score = Math.min(maxDegree, marks.score);
   return {
     score, maxDegree, needsReview: Boolean(reviewReason), reviewReason,
-    points: marks.points, transcription: marks.transcription || ''
+    points: marks.points.map(({ evidence, ...point }) => point), transcription: marks.transcription || ''
   };
 }
 
@@ -208,22 +229,42 @@ const lookAtEssays = (items, models, { subject, deadline }) => askTogether(items
   check: answersEach(group, (r, e) => e.rubric.points.every((_, k) => list(r.points).filter(p => p.id === k + 1).length === 1))
 }), readEssayMarks);
 
-// درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية
-const isCertain = (marks, maxDegree) => marks.readable && marks.confidence === 'HIGH' && marks.evidenceFound && marks.score >= maxDegree;
+// درجة كاملة ومتأكد منها مابتحتاجش مراجعة تانية. الصورة بتتقري مرتين دايماً: غلطة في قراية رقم بتغيّر الدرجة
+const isCertain = (marks, item) => !item.image && marks.confidence === 'HIGH' && marks.evidenceFound
+  && marks.score >= item.maxDegree && !looksOff(marks, item);
 
-function compareLooks(first, second, maxDegree) {
+const canCompare = (first, second) => Boolean(second) && first.readable && second.readable;
+
+/** اتنين من تلات مراجعات متفقين على كل عنصر: دي الدرجة. null: لسه فيه عنصر كل واحد شايفه بشكل */
+function majority(looks, maxDegree) {
+  const third = looks[2];
+  if (!third?.readable || third.confidence === 'LOW' || !third.evidenceFound) return null;
+  const points = third.points.map((point, i) => {
+    const agreeing = looks.slice(0, 2).filter(l => close(l.points[i].awarded, point.awarded, maxDegree) && l.confidence !== 'LOW');
+    if (agreeing.length > 0) return point;
+    const [a, b] = looks.map(l => l.points[i]);
+    return close(a.awarded, b.awarded, maxDegree) && looks.every(l => l.confidence !== 'LOW') ? b : null;
+  });
+  return points.includes(null) ? null : { ...third, points, score: round(points.reduce((sum, p) => sum + p.awarded, 0)) };
+}
+
+function compareLooks(first, second, maxDegree, third = null) {
   if (!second) return first.readable ? essayResult(first, maxDegree, REVIEW.UNSURE) : failed(maxDegree, REVIEW.UNREADABLE);
   if (!first.readable || !second.readable) return failed(maxDegree, REVIEW.UNREADABLE, second.transcription || first.transcription);
-  if (!closeScores(first.score, second.score, maxDegree)) {
+  if (!sameMarks(first, second, maxDegree)) {
+    const agreed = majority([first, second, third], maxDegree);
+    if (agreed) return essayResult(agreed, maxDegree);
     // المؤقتة هي الأقل: زيادة الدرجة بعد مراجعة المدرس أحسن من نقصها
-    return essayResult(first.score < second.score ? first : second, maxDegree, `اتصحّحت مرتين بدرجتين مختلفتين: ${first.score} و${second.score}`);
+    return essayResult(first.score < second.score ? first : second, maxDegree, close(first.score, second.score, maxDegree)
+      ? 'المراجعتين اختلفوا على أنهي نقطة تاخد الدرجة'
+      : `اتصحّحت مرتين بدرجتين مختلفتين: ${first.score} و${second.score}`);
   }
   return essayResult(second, maxDegree, second.confidence === 'LOW' || !second.evidenceFound ? REVIEW.UNSURE : null);
 }
 
 function gradeWithoutAI({ modelAnswer, maxDegree, typed, image }) {
   const settled = { maxDegree, needsReview: false, reviewReason: null, transcription: '' };
-  if (!typed && !image) return { ...settled, score: 0, points: [] };
+  if (!image && isNoAnswer(normalize(typed))) return { ...settled, score: 0, points: [] };
   if (image || !sameAsModel(typed, modelAnswer)) return null;
   return { ...settled, score: maxDegree, points: [{ requirement: 'مطابقة للإجابة النموذجية', marks: maxDegree, awarded: maxDegree, note: '' }] };
 }
@@ -256,7 +297,7 @@ async function gradeEssays(essays, { subject, deadline } = {}) {
     ready.forEach((item, i) => {
       const first = firstLooks[i];
       if (!first) return;
-      if (isCertain(first, item.maxDegree)) settle(item, essayResult(first, item.maxDegree));
+      if (isCertain(first, item)) settle(item, essayResult(first, item.maxDegree));
       else doubtful.push({ item, first });
     });
     if (doubtful.length > 0) {
@@ -266,7 +307,21 @@ async function gradeEssays(essays, { subject, deadline } = {}) {
           console.error('Essay second look failed:', err.message);
           return [];
         });
-      doubtful.forEach(({ item, first }, i) => settle(item, compareLooks(first, secondLooks[i], item.maxDegree)));
+      const split = [];
+      doubtful.forEach(({ item, first }, i) => {
+        const second = secondLooks[i];
+        if (canCompare(first, second) && !sameMarks(first, second, item.maxDegree)) split.push({ item, first, second });
+        else settle(item, compareLooks(first, second, item.maxDegree));
+      });
+      if (split.length > 0) {
+        split.forEach(d => { used.add(d.first.model); used.add(d.second.model); });
+        const thirdLooks = await lookAtEssays(split.map(d => d.item), THIRD_LOOK.filter(m => !used.has(m)), { subject, deadline })
+          .catch(err => {
+            console.error('Essay third look failed:', err.message);
+            return [];
+          });
+        split.forEach(({ item, first, second }, i) => settle(item, compareLooks(first, second, item.maxDegree, thirdLooks[i])));
+      }
     }
   } catch (err) {
     console.error('Essay grading failed:', err.message);
@@ -284,9 +339,13 @@ const essayNote = (result) => result.points
 const SHORT_SYSTEM = `أنت مصحّح أسئلة «أكمل». ${DATA_RULE}
 لكل عنصر في items قرر هل إجابة الطالب تنفع مكان الفراغ وبنفس معنى الإجابة المعتمدة:
 - CORRECT: نفس المعنى أو مرادف علمي مقبول، أو نفس الرقم بعد تحويل الوحدة أو تقريب مناسب، أو نقص الوحدة وهي واضحة من السؤال، أو غلطة إملاء بسيطة مابتغيّرش المعنى.
-- INCORRECT: معنى مختلف أو أعم أو أخص من المطلوب، أو عكس المعنى، أو إجابة ناقصة، أو أكتر من إجابة مختلفة، أو رمز علمي مختلف (CO غير Co).
-accepted فيها الإجابة المعتمدة، والفاصلة بتفصل بين إجابات كل واحدة منها مقبولة لوحدها.
-لو العنصر فيه blanks بدل accepted، السؤال فيه كذا فراغ ودي إجابة كل فراغ بالترتيب: CORRECT بس لو كلهم صح في مكانهم. correctBlanks عدد الفراغات الصح. من غير blanks اكتب correctBlanks = 0.
+- INCORRECT: معنى مختلف أو أعم أو أخص من المطلوب، أو عكس المعنى، أو إجابة ناقصة، أو أكتر من إجابة مختلفة، أو رمز علمي مختلف (CO غير Co)، أو مصطلح تاني قريب في الكتابة (ميتوزي وميوزي)، أو وحدة لكمية تانية (م/ث مكان م/ث²).
+- لو السؤال لغة (قواعد أو إملاء)، شكل الكلمة نفسه هو المطلوب: go غير goes، وأي غلطة إملاء INCORRECT.
+accepted فيها الإجابة المعتمدة. «أو» بتفصل بين إجابات كل واحدة منها مقبولة لوحدها.
+لو فيه blankNumber، السؤال فيه كذا فراغ، وaccepted وstudentAnswer بتوع الفراغ رقم blankNumber بس.
+لو العنصر فيه listed بدل accepted، المدرس كاتب كذا إجابة وبينهم فاصلة. شوف السؤال: لو طالب أكتر من حاجة (هما، اذكر، حلول المعادلة) يبقى كلهم مطلوبين بأي ترتيب، وCORRECT بس لو كلهم موجودين من غير زيادة غلط. ولو طالب حاجة واحدة وكل اللي في listed أسماء ليها، أي واحدة منهم CORRECT. لو السؤال مش موضّح، confidence = LOW. correctBlanks عدد اللي الطالب كتبه صح منهم.
+لو العنصر فيه blanks بدل accepted، السؤال فيه كذا فراغ ودي إجابة كل فراغ بالترتيب: CORRECT بس لو كلهم صح في مكانهم. correctBlanks عدد الفراغات الصح. من غير blanks وlisted اكتب correctBlanks = 0.
+لو السؤال معتمد على رسمة ومش موجودة، confidence = LOW.
 confidence = HIGH بس لو أي مدرس هيقول نفس الحكم. reason جملة قصيرة بالعامية المصرية. لازم ترد على كل id مرة واحدة.`;
 
 const SHORT_SCHEMA = {
@@ -307,66 +366,110 @@ const SHORT_SCHEMA = {
   required: ['results']
 };
 
-/** items: [{ questionText, correctAnswer, studentAnswer }]. بيرجع لكل واحد { isCorrect, needsReview, reviewReason, note } */
+/** إجابة الطالب مقسّمة على اللي هيتحكم عليه لوحده: كل فراغ جزء. verdict UNSURE: محتاج الذكاء الاصطناعي */
+function readShortAnswer({ questionText, correctAnswer, studentAnswer }) {
+  const blanks = matchBlanks(studentAnswer, correctAnswer, questionText);
+  if (blanks) return blanks.keys.map((key, i) => ({ key, given: blanks.given[i], verdict: blanks.verdicts[i], blankNumber: i + 1 }));
+  return [{
+    key: correctAnswer, given: studentAnswer, verdict: matchFillBlank(studentAnswer, correctAnswer, questionText),
+    blanks: blankKeys(correctAnswer, questionText), required: requiredParts(correctAnswer, questionText)
+  }];
+}
+
+const SURE = { [MATCH.RIGHT]: { correct: true, note: 'مطابقة للإجابة النموذجية' }, [MATCH.WRONG]: { correct: false, note: '' } };
+
+/** الدرجة بتتقسم على الفراغات بالتساوي. share نصيب الإجابة من درجة السؤال، من 0 لـ 1 */
+function joinParts(parts) {
+  const right = parts.filter(p => p.correct).length;
+  const reviewReason = parts.find(p => p.reviewReason)?.reviewReason || null;
+  const isCorrect = right === parts.length;
+  const describe = (p, i) => `الفراغ ${i + 1}: ${p.reviewReason ? 'محتاج مراجعة' : p.correct ? 'صح' : 'غلط'}${p.note && !(p.correct && !p.reviewReason) ? `. ${p.note}` : ''}`;
+  return {
+    isCorrect, share: right / parts.length, needsReview: Boolean(reviewReason), reviewReason,
+    note: parts.length === 1 || isCorrect && !reviewReason ? parts[0].note : parts.map(describe).join('\n')
+  };
+}
+
+/** الحكم من غير ذكاء اصطناعي. null: فيه جزء مش أكيد */
+function gradeShortDirectly(item) {
+  const parts = readShortAnswer(item);
+  return parts.some(p => p.verdict === MATCH.UNSURE) ? null : joinParts(parts.map(p => SURE[p.verdict]));
+}
+
+// حكم «صح» محتاج رأي تاني: كلمة قريبة في الكتابة، أو عكس المطلوب، أو من غير الرقم المطلوب
+const isRisky = ({ key, given }) => {
+  const [wanted, written] = [numbersIn(key), numbersIn(given)];
+  return looksLikeTypo(given, key) || hasOppositeWord(key, given) || (wanted.length > 0 && !wanted.some(n => written.includes(n)));
+};
+
+/**
+ * items: [{ questionText, correctAnswer, studentAnswer, figure }].
+ * بيرجع لكل واحد { isCorrect, share, needsReview, reviewReason, note }
+ */
 async function gradeShortAnswers(items, { subject, deadline } = {}) {
-  const results = items.map(item => {
-    const match = matchFillBlank(item.studentAnswer, item.correctAnswer, item.questionText);
-    if (match === MATCH.UNSURE) return null;
-    return { isCorrect: match === MATCH.RIGHT, needsReview: false, reviewReason: null, note: match === MATCH.RIGHT ? 'مطابقة للإجابة النموذجية' : '' };
-  });
+  const parts = items.flatMap((item, itemIndex) => readShortAnswer(item)
+    .map(part => ({ ...part, item, itemIndex, settled: SURE[part.verdict] || null })));
 
-  const blanks = items.map(item => blankKeys(item.correctAnswer, item.questionText));
-
-  const look = async (indexes, models) => {
+  const look = async (open, models) => {
+    const figures = [...new Set(open.map(p => p.item).filter(item => item.figure))];
     const { answer, model } = await askGemini({
       system: SHORT_SYSTEM,
-      parts: [data({
-        subject,
-        items: indexes.map(i => ({
-          id: i, question: items[i].questionText, ...(blanks[i] ? { blanks: blanks[i] } : { accepted: items[i].correctAnswer }),
-          studentAnswer: String(items[i].studentAnswer).slice(0, 1000)
-        }))
-      })],
+      parts: [
+        ...figures.flatMap(item => [
+          textPart(`رسمة السؤال بتاع id ${open.filter(p => p.item === item).map(p => parts.indexOf(p)).join(' و')}:`), imagePart(item.figure)
+        ]),
+        data({
+          subject,
+          items: open.map(p => ({
+            id: parts.indexOf(p), question: p.item.questionText,
+            ...(p.blankNumber ? { blankNumber: p.blankNumber } : {}),
+            ...(p.blanks ? { blanks: p.blanks } : p.required ? { listed: p.required } : { accepted: p.key }),
+            studentAnswer: String(p.given).slice(0, 1000)
+          }))
+        })
+      ],
       schema: SHORT_SCHEMA, models, thinkingLevel: 'LOW', deadline,
-      check: a => indexes.every(i => list(a.results).filter(r => r.id === i).length === 1)
+      check: a => open.every(p => list(a.results).filter(r => r.id === parts.indexOf(p)).length === 1)
     });
-    return { model, byId: new Map(answer.results.map(r => [r.id, r])) };
+    const byId = new Map(answer.results.map(r => [r.id, r]));
+    return { model, of: (part) => byId.get(parts.indexOf(part)) };
   };
 
-  const open = results.flatMap((r, i) => (r ? [] : [i]));
-  if (open.length === 0) return results;
+  const settle = (part, r, reviewReason = null) => {
+    part.settled = { correct: r.verdict === 'CORRECT', reviewReason, note: r.reason };
+  };
 
+  const open = parts.filter(p => !p.settled);
   try {
-    const { model: firstModel, byId: first } = await look(open, FIRST_LOOK);
-    const settle = (i, r, reviewReason = null) => {
-      results[i] = { isCorrect: r.verdict === 'CORRECT', needsReview: Boolean(reviewReason), reviewReason, note: r.reason };
-    };
-    const doubtful = open.filter(i => {
-      const r = first.get(i);
-      if (r.verdict === 'CORRECT' && r.confidence === 'HIGH' && items[i].correctAnswer?.trim()) {
-        settle(i, r);
-        return false;
-      }
-      return true;
-    });
-    if (doubtful.length > 0) {
-      const { byId: second } = await look(doubtful, SECOND_LOOK.filter(m => m !== firstModel));
-      doubtful.forEach(i => {
-        const [a, b] = [first.get(i), second.get(i)];
-        const agreed = a.verdict === b.verdict && b.confidence !== 'LOW' && items[i].correctAnswer?.trim();
-        // فراغ صح وفراغ غلط: الدرجة قرار المدرس
-        if (blanks[i] && agreed && b.verdict === 'INCORRECT' && b.correctBlanks > 0) {
-          settle(i, b, REVIEW.SOME_BLANKS);
-          return;
-        }
-        // مختلفين: مؤقتاً غلط لحد ما المدرس يقرر
-        settle(i, agreed ? b : { ...b, verdict: a.verdict === b.verdict ? b.verdict : 'INCORRECT' }, agreed ? null : REVIEW.UNSURE);
+    if (open.length > 0) {
+      const first = await look(open, FIRST_LOOK);
+      const doubtful = open.filter(p => {
+        const r = first.of(p);
+        const accepted = r.verdict === 'CORRECT' && r.confidence === 'HIGH' && p.key?.trim() && !isRisky(p);
+        if (accepted) settle(p, r);
+        return !accepted;
       });
+      if (doubtful.length > 0) {
+        const second = await look(doubtful, SECOND_LOOK.filter(m => m !== first.model));
+        doubtful.forEach(p => {
+          const [a, b] = [first.of(p), second.of(p)];
+          const opposite = b.verdict === 'CORRECT' && hasOppositeWord(p.key, p.given);
+          const agreed = a.verdict === b.verdict && b.confidence !== 'LOW' && p.key?.trim() && !opposite;
+          // جزء صح وجزء غلط ومش عارفين نفصلهم: الدرجة قرار المدرس
+          if ((p.blanks || p.required) && agreed && b.verdict === 'INCORRECT' && b.correctBlanks > 0) {
+            settle(p, b, REVIEW.SOME_BLANKS);
+            return;
+          }
+          // مختلفين: مؤقتاً غلط لحد ما المدرس يقرر
+          settle(p, agreed ? b : { ...b, verdict: a.verdict === b.verdict && !opposite ? b.verdict : 'INCORRECT' }, agreed ? null : REVIEW.UNSURE);
+        });
+      }
     }
   } catch (err) {
     console.error('Short answers grading failed:', err.message);
   }
-  return results.map(r => r || { isCorrect: false, needsReview: true, reviewReason: REVIEW.UNAVAILABLE, note: '' });
+  return items.map((_, i) => joinParts(parts.filter(p => p.itemIndex === i)
+    .map(p => p.settled || { correct: false, reviewReason: REVIEW.UNAVAILABLE, note: '' })));
 }
 
 /* ============ مراجعة مفتاح الحل قبل النشر ============ */
@@ -444,4 +547,4 @@ function isKeyRight(q, r) {
   return r.agrees || (q.type === 'FILL_BLANK' && matchFillBlank(r.answer, key, q.text) === MATCH.RIGHT);
 }
 
-module.exports = { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, checkAnswerKey, matchChoice, REVIEW };
+module.exports = { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, gradeShortDirectly, checkAnswerKey, matchChoice, REVIEW };
