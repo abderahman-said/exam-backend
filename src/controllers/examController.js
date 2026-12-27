@@ -1061,6 +1061,7 @@ exports.getParentReport = async (req, res) => {
             isCorrect: ans.isCorrect,
             needsReview: ans.needsReview,
             degreeEarned: ans.degreeEarned,
+            maxDegree: ans.question?.degree,
             explanation: ans.question?.explanation || ''
           };
         })
@@ -1466,11 +1467,12 @@ exports.aiGradeEssay = async (req, res) => {
         if (req.subscription.isFree) {
           return res.status(403).json({ error: 'مراجعة «أكمل» بالذكاء الاصطناعي في الباقات المدفوعة. اختار باقتك من صفحة «الاشتراك».', planRequired: true });
         }
+        const figure = await readImage(question.figureUrl);
         const [graded] = await trackAI({ kind: AI_KIND.GRADE, teacherId: req.user.id }, () => gradeShortAnswers([{
-          questionText: question.text, correctAnswer: question.key, studentAnswer: answer.answerGiven
+          questionText: question.text, correctAnswer: question.key, studentAnswer: answer.answerGiven, figure
         }], { subject, deadline }));
         if (graded.reviewReason === REVIEW.UNAVAILABLE) return sendGradingUnavailable(res);
-        const score = graded.isCorrect ? question.degree : 0;
+        const score = Math.round(graded.share * question.degree * 100) / 100;
         return res.json({ success: true, grading: toGradingReport({
           score, maxDegree: question.degree, needsReview: graded.needsReview, reviewReason: graded.reviewReason, transcription: answer.answerGiven,
           points: [{ requirement: 'الإجابة', marks: question.degree, awarded: score, note: graded.note }]

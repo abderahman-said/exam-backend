@@ -5,6 +5,8 @@ const BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 // والأقوى حصته قليلة فبنسيبه للمراجعة التانية: موديل مختلف علشان مايكررش نفس الغلطة
 const FIRST_LOOK = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'];
 const SECOND_LOOK = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
+// التحكيم لما أول مراجعتين يختلفوا: أقوى موديل لسه ماشافش الإجابة
+const THIRD_LOOK = SECOND_LOOK;
 const CALL_TIMEOUT_MS = 60 * 1000; // ممكن يتغيّر للطلب الواحد
 // لو الموديل ماردّش في الوقت ده، بنسأل اللي بعده جنبه وناخد أول رد كامل
 const SLOW_AFTER_MS = 8 * 1000;
@@ -136,4 +138,4 @@ async function askGemini({
   });
 }
 
-module.exports = { askGemini, textPart, imagePart, isConfigured, FIRST_LOOK, SECOND_LOOK };
+module.exports = { askGemini, textPart, imagePart, isConfigured, FIRST_LOOK, SECOND_LOOK, THIRD_LOOK };
