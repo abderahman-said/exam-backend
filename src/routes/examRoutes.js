@@ -28,6 +28,7 @@ router.post('/:id/grade-pending', requireActiveTeacher, examController.gradePend
 router.post('/:id/attempts/:attemptId/reopen', requireAuth, examController.reopenAttempt);
 router.post('/:id/approve-suggested', requireAuth, examController.approveSuggestedGrades);
 router.post('/:id/duplicate', requireActiveTeacher, examController.duplicateExam);
+router.patch('/:id/questions/:questionId', requireAuth, examController.updateQuestion);
 router.post('/:id/questions/:questionId/bonus-full-degree', requireActiveTeacher, examController.distributeQuestionFullDegree);
 
 module.exports = router;

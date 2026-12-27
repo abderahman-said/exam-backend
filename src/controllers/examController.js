@@ -20,6 +20,7 @@ const { gradeEssays, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = re
 const {
   readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, examRubrics, sumDegrees
 } = require('../services/examGrading');
+const { editQuestion } = require('../services/questionEdit');
 const { isConfigured: isAIConfigured } = require('../services/gemini');
 const { AI_KIND, trackAI, trackEssays } = require('../utils/aiUsage');
 const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
@@ -1798,6 +1799,19 @@ exports.updateStudentAnswerGrade = async (req, res) => {
 // ==========================================================
 // معالجة الشذوذ الإحصائي: منح درجة سؤال كاملة لجميع الطلاب بضغطة واحدة
 // ==========================================================
+// تعديل سؤال بعد النشر، والدرجات بتتحسب من جديد
+exports.updateQuestion = async (req, res) => {
+  try {
+    const result = await editQuestion({ examId: req.params.id, questionId: req.params.questionId, teacherId: req.user.id, body: req.body || {} });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    if (sendFileError(res, err)) return;
+    console.error('Update question error:', err);
+    return res.status(500).json({ error: 'السؤال مااتحفظش. جرّب تاني.' });
+  }
+};
+
 exports.distributeQuestionFullDegree = async (req, res) => {
   try {
     const { id, questionId } = req.params;
