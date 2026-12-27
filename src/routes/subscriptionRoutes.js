@@ -7,6 +7,7 @@ const { requireTeacher } = require('../middlewares/auth');
 router.use(requireTeacher);
 
 router.get('/', subscriptionController.getTeacherSubscription);
+router.post('/trial', subscriptionController.startTrial);
 router.post('/pay', subscriptionController.submitPayment);
 router.get('/payments/:id/receipt', subscriptionController.getReceipt);
 router.put('/pricing', subscriptionController.updateTeacherPricing);

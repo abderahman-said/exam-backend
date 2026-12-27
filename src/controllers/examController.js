@@ -341,6 +341,7 @@ exports.getExamDetails = async (req, res) => {
         attempts: {
           orderBy: { score: 'desc' },
           include: {
+            student: { select: { parentPhone: true } },
             answers: {
               include: { question: true }
             }
@@ -353,8 +354,9 @@ exports.getExamDetails = async (req, res) => {
       return res.status(404).json({ error: 'الامتحان غير موجود' });
     }
 
-    // حساب إحصائيات ذكية
-    const attempts = exam.attempts || [];
+    // الرقم اللي الطالب كتبه وقت الدخول ممكن يكون رقمه هو، فالمسجل عند المدرس أولى
+    const attempts = (exam.attempts || []).map(({ student, ...att }) => ({ ...att, parentPhone: student?.parentPhone || att.parentPhone }));
+    exam.attempts = attempts;
     const totalAttempts = attempts.length;
     let avgScore = 0;
     let maxScore = 0;
@@ -453,7 +455,7 @@ exports.getExamDetails = async (req, res) => {
       answerSheet: answerSheetOf(exam.id, exam.questions.length),
       triageQueue,
       ungradedCount: waitingFor(REVIEW.UNAVAILABLE) + (canGradeOverLimit ? overLimitCount : 0),
-      essaysOverLimit: canGradeOverLimit ? null : essayQuota && { count: overLimitCount, limit: essayQuota.limit, isFree: essayQuota.isFree },
+      essaysOverLimit: canGradeOverLimit ? null : essayQuota && { count: overLimitCount, limit: essayQuota.limit, isFree: essayQuota.isFree, isTrial: essayQuota.isTrial },
       keyWarnings: exam.questions
         .map(q => ({ questionIndex: q.questionIndex, problem: readQuestion(q).details?.rubric?.modelProblem }))
         .filter(w => w.problem),
@@ -1494,9 +1496,11 @@ exports.aiGradeEssay = async (req, res) => {
 
     const [usageId] = await reserveEssays(req.user.id, 1);
     if (!usageId) {
-      const { limit } = await getEssayQuota(req.user.id);
+      const { limit, isTrial } = await getEssayQuota(req.user.id);
       return res.status(403).json({
-        error: `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
+        error: isTrial
+          ? `خلّصت تصحيح المقالي المتاح في التجربة (${limit}). صحّحها بنفسك، أو اختار باقة من صفحة «الاشتراك».`
+          : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
         essayLimitReached: true
       });
     }

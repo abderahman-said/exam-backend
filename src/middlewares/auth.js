@@ -65,7 +65,9 @@ async function requireActiveTeacher(req, res, next) {
 
       if (state.overLimit) {
         return res.status(403).json({
-          error: `عدد طلابك (${state.activeStudents}) أكبر من سعة باقتك${state.isFree ? ' المجانية' : ''} (${state.studentLimit}). رقّي الباقة من صفحة «الاشتراك» للاستمرار.`,
+          error: state.trialEnded
+            ? `تجربتك المجانية خلصت، وعدد طلابك (${state.activeStudents}) أكبر من الباقة المجانية (${state.studentLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل. نتايجك محفوظة.`
+            : `عدد طلابك (${state.activeStudents}) أكبر من سعة باقتك${state.isFree ? ' المجانية' : ''} (${state.studentLimit}). رقّي الباقة من صفحة «الاشتراك» للاستمرار.`,
           studentLimitExceeded: true
         });
       }
