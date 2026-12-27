@@ -45,6 +45,19 @@ function stateOf(payments) {
 
 const feeOf = (teacher) => teacher.pricePerStudent || 50;
 
+/** حالة كل شهر لطالب واحد من يوم ما سجّل، الأحدث الأول. payments بتاعته هو، مرتبة من الأحدث */
+exports.feeMonths = (teacher, student, payments) => ({
+  fee: feeOf(teacher),
+  current: currentMonth(),
+  months: reviewMonths(teacher)
+    // الشهر الجاي بيظهر لو اتدفع بس، علشان مايبانش متأخر قبل ميعاده
+    .filter(month => payments.some(p => p.month === month) || (month >= monthOf(student.createdAt) && month <= currentMonth()))
+    .map(month => {
+      const { state, payment } = stateOf(payments.filter(p => p.month === month));
+      return { month, state, amount: payment?.amount ?? null, method: payment?.method || null, note: payment?.note || null };
+    })
+});
+
 // ==================== الطالب ====================
 
 // كل تسجيلات الطالب عند معلميه (نفس المطابقة بالأرقام المستخدمة في لوحة الطالب)
