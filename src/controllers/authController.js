@@ -107,19 +107,19 @@ exports.teacherLogin = async (req, res) => {
     }
 
     await guard.succeed();
-    const mustChange = isWeak(password);
-    const token = signToken(teacherClaims(teacher), mustChange);
+    // المدرس بيدخل على طول حتى لو كلمته سهلة، واللوحة بتنبّهه. الطالب والأدمن لسه لازم يغيّروها
+    const token = signToken(teacherClaims(teacher));
 
     return res.json({
       message: 'تم تسجيل دخول المعلم بنجاح',
       token,
-      mustChangePassword: mustChange,
       user: {
         id: teacher.id,
         name: teacher.name,
         phone: teacher.phone,
         centerName: teacher.centerName,
         subscriptionStatus: teacher.subscriptionStatus,
+        weakPassword: isWeak(password),
         role: 'TEACHER'
       }
     });
