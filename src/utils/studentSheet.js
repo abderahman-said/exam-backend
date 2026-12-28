@@ -1,5 +1,4 @@
 const { Readable } = require('stream');
-const ExcelJS = require('exceljs');
 const { normalizePhone } = require('./phone');
 const { fileError } = require('./files');
 
@@ -64,6 +63,7 @@ async function readStudentSheet({ buffer, originalname }) {
     throw fileError('ملفات xls القديمة مش مدعومة. افتح الملف في Excel واحفظه «xlsx» وارفعه تاني.');
   }
 
+  const ExcelJS = require('exceljs'); // تقيلة، فبتتحمّل وقت الحاجة بس
   const workbook = new ExcelJS.Workbook();
   try {
     if (name.endsWith('.csv')) await readCsv(workbook, buffer);

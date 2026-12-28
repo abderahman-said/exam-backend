@@ -30,6 +30,8 @@ app.use((req, res, next) => {
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   if (req.method === 'OPTIONS') {
+    // المتصفح بيستأذن قبل كل طلب. بيفتكر الإذن ساعتين بدل ما يسأل كل مرة
+    res.header('Access-Control-Max-Age', '7200');
     return res.status(200).end();
   }
   next();

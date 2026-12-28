@@ -129,9 +129,29 @@ exports.studentSelfRegister = async (req, res) => {
   }
 };
 
+/** مجموعة المعلم ومعاها طلابها، المقبولين لوحدهم والمستنيين لوحدهم. من غير id: أحدث مجموعة */
+async function readGroup(teacherId, id) {
+  const group = await prisma.group.findFirst({
+    where: { teacherId, ...(id ? { id } : {}) },
+    include: { students: { orderBy: { name: 'asc' } } },
+    orderBy: { createdAt: 'desc' }
+  });
+  if (!group) return null;
+  const pendingStudents = group.students.filter(s => s.status === 'PENDING').map(safeStudent);
+  return {
+    ...group,
+    students: group.students.filter(s => s.status !== 'PENDING').map(safeStudent),
+    pendingStudents,
+    pendingCount: pendingStudents.length
+  };
+}
+
+// open: رقم المجموعة المفتوحة قدام المدرس (أو latest)، علشان طلابها يوصلوا في نفس الطلب
 exports.getGroups = async (req, res) => {
   try {
-    const groups = await prisma.group.findMany({
+    const { open } = req.query;
+    const openId = typeof open === 'string' && open !== 'latest' ? open : null;
+    const groupsQuery = prisma.group.findMany({
       where: { teacherId: req.user.id },
       include: {
         _count: {
@@ -143,7 +163,11 @@ exports.getGroups = async (req, res) => {
       },
       orderBy: { createdAt: 'desc' }
     });
-    return res.json({ groups });
+    if (!open) return res.json({ groups: await groupsQuery });
+
+    const [groups, opened] = await Promise.all([groupsQuery, readGroup(req.user.id, openId)]);
+    // المجموعة اللي كانت مفتوحة اتحذفت: نفتح الأحدث
+    return res.json({ groups, group: opened || (openId ? await readGroup(req.user.id) : null) });
   } catch (err) {
     return res.status(500).json({ error: 'حدث خطأ أثناء جلب المجموعات' });
   }
@@ -172,31 +196,11 @@ exports.createGroup = async (req, res) => {
 
 exports.getGroupById = async (req, res) => {
   try {
-    const { id } = req.params;
-    const group = await prisma.group.findFirst({
-      where: { id, teacherId: req.user.id },
-      include: {
-        students: {
-          orderBy: { name: 'asc' }
-        }
-      }
-    });
-
+    const group = await readGroup(req.user.id, req.params.id);
     if (!group) {
       return res.status(404).json({ error: 'المجموعة غير موجودة' });
     }
-
-    const approvedStudents = group.students.filter(s => s.status !== 'PENDING');
-    const pendingStudents = group.students.filter(s => s.status === 'PENDING');
-
-    return res.json({
-      group: {
-        ...group,
-        students: approvedStudents.map(safeStudent),
-        pendingStudents: pendingStudents.map(safeStudent),
-        pendingCount: pendingStudents.length
-      }
-    });
+    return res.json({ group });
   } catch (err) {
     return res.status(500).json({ error: 'فشل جلب تفاصيل المجموعة' });
   }

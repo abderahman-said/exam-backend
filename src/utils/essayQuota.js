@@ -16,9 +16,12 @@ const countedWhere = (teacherId, since) => ({
   OR: [{ model: { not: null } }, { createdAt: { gte: new Date(Date.now() - STALE_MS) } }]
 });
 
-/** { limit, used, left, since, isFree, isTrial } للشهر الحالي، أو للتجربة لو لسه شغالة */
-async function getEssayQuota(teacherId) {
-  const [teacher, config] = await Promise.all([
+/**
+ * { limit, used, left, since, isFree, isTrial } للشهر الحالي، أو للتجربة لو لسه شغالة.
+ * known: { teacher, config } لو متحمّلين قبل كده
+ */
+async function getEssayQuota(teacherId, known) {
+  const [teacher, config] = known ? [known.teacher, known.config] : await Promise.all([
     prisma.teacher.findUnique({
       where: { id: teacherId },
       select: { subscriptionStatus: true, subscriptionExpiresAt: true, studentLimit: true }
