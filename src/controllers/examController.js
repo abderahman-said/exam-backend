@@ -41,6 +41,7 @@ const {
   formatDateTime
 } = require('../utils/examSchedule');
 const { getPlatformConfig } = require('../utils/platformConfig');
+const { getPhoneVariants } = require('../utils/studentIdentity');
 const {
   fileUrl, newPaper, extractQuestionImage, getPaperPages,
   saveAnswerImage, getAnswerImages, deleteUnusedAnswerImages, readImage, sendFileError
@@ -76,27 +77,6 @@ function normalizeArabicText(text) {
     .replace(/[\u064B-\u065F\u0670]/g, '') // إزالة التشكيل
     .replace(/[^\w\s\u0600-\u06FF]/g, '') // إزالة علامات الترقيم
     .replace(/\s+/g, ' '); // توحيد المسافات
-}
-
-// توليد جميع صيغ رقم الهاتف المحتملة لمطابقة تامة
-function getPhoneVariants(phone) {
-  if (!phone) return [];
-  const raw = String(phone).trim();
-  const digits = raw.replace(/[^0-9]/g, '');
-  let standard = digits;
-  if (digits.startsWith('20') && digits.length === 12) {
-    standard = '0' + digits.substring(2);
-  } else if (digits.startsWith('0020') && digits.length === 14) {
-    standard = '0' + digits.substring(4);
-  }
-  const variants = new Set([raw, digits, standard]);
-  if (standard.startsWith('0') && standard.length === 11) {
-    variants.add(standard.substring(1));
-    variants.add('20' + standard.substring(1));
-    variants.add('+20' + standard.substring(1));
-    variants.add('0020' + standard.substring(1));
-  }
-  return [...variants].filter(Boolean);
 }
 
 // الامتحان مرة واحدة للطالب: بعد التسليم بيشوف الإجابات الصح في التقرير،
@@ -507,6 +487,9 @@ exports.getExamDetails = async (req, res) => {
         }
       });
     });
+
+    // نص السؤال موجود مرة في exam.questions. تكراره مع كل إجابة كان بيكبّر الرد مع المجموعات الكبيرة
+    exam.attempts = attempts.map(att => ({ ...att, answers: att.answers.map(({ question, ...ans }) => ans) }));
 
     // اللي زيادة عن الحد يتصحّح تلقائي لو الرصيد رجع (شهر جديد أو باقة أكبر)
     const waitingFor = (reason) => triageQueue.filter(item => item.reviewReason === reason).length;
@@ -1095,7 +1078,11 @@ exports.exportToExcel = async (req, res) => {
       include: {
         attempts: {
           where: { isCompleted: true },
-          orderBy: { score: 'desc' }
+          orderBy: { score: 'desc' },
+          include: {
+            student: { select: { parentPhone: true } },
+            answers: { where: { needsReview: true }, select: { needsReview: true, reviewReason: true } }
+          }
         }
       }
     });
@@ -1118,6 +1105,7 @@ exports.exportToExcel = async (req, res) => {
       { header: 'الدرجة', key: 'score', width: 12 },
       { header: 'الدرجة الكلية', key: 'total', width: 12 },
       { header: 'النسبة المئوية', key: 'percentage', width: 14 },
+      { header: 'إجابات لسه ماتصحّحتش', key: 'ungraded', width: 22 },
       { header: 'مرات مغادرة الامتحان (شبهة غش)', key: 'cheat', width: 28 },
       { header: 'تاريخ ووقت التسليم', key: 'submittedAt', width: 22 }
     ];
@@ -1135,12 +1123,13 @@ exports.exportToExcel = async (req, res) => {
       sheet.addRow({
         index: idx + 1,
         name: att.studentName,
-        parentPhone: att.parentPhone || '-',
+        parentPhone: att.student?.parentPhone || att.parentPhone || '-',
         score: att.score,
         total: exam.totalDegree,
         percentage: `${percentage}%`,
+        ungraded: att.answers.filter(hasNoGrade).length || '-',
         cheat: att.tabSwitchCount > 0 ? `${att.tabSwitchCount} مرة` : 'التزام تام',
-        submittedAt: att.submittedAt ? new Date(att.submittedAt).toLocaleString('ar-EG') : '-'
+        submittedAt: att.submittedAt ? formatDateTime(att.submittedAt) : '-'
       });
     });
 
@@ -1563,10 +1552,18 @@ exports.omrScanSubmit = async (req, res) => {
     }
 
     let score = 0;
+    let onPaper = 0;
     const answersToCreate = [];
     const answersBreakdown = [];
 
     questions.forEach((q, idx) => {
+      // المقالي والأكمل إجابتهم مكتوبة على الورق، والماسح بيقرا الدواير بس: المدرس يحط درجتهم
+      if (readQuestion(q).type !== 'MCQ') {
+        onPaper += 1;
+        answersToCreate.push({ questionId: q.id, answerGiven: '', isCorrect: false, degreeEarned: 0, needsReview: true, reviewReason: REVIEW.ON_PAPER });
+        answersBreakdown.push({ questionIndex: idx + 1, originalIndex: q.questionIndex, onPaper: true, degree: q.degree });
+        return;
+      }
       const studentAns = String(answers[idx] || '').trim();
       const normStudent = normalizeArabicText(studentAns);
       const normCorrect = normalizeArabicText(q.correctAnswer);
@@ -1632,6 +1629,7 @@ exports.omrScanSubmit = async (req, res) => {
         percentage
       },
       answersBreakdown,
+      onPaper,
       modelCode: paperModel,
       nameImage: foundByDigits ? visionResult.nameImage : null,
       isLiveAI: Boolean(visionResult?.byAI)

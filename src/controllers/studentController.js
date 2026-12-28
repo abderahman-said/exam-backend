@@ -545,8 +545,14 @@ exports.submitAnswerAppeal = async (req, res) => {
       return res.status(400).json({ error: 'الإجابة دي لسه بتتصحّح. استنى درجتها الأول.' });
     }
 
+    // الدرجة والحل لسه مخفيين عن الطالب، فمفيش حاجة يطلب مراجعتها
+    if (!answersVisibility(answer.attempt.exam).visible) {
+      return res.status(403).json({ error: 'تقدر تطلب مراجعة الإجابة بعد ما الإجابات تظهر.' });
+    }
+
     const updated = await prisma.studentAnswer.update({
       where: { id: answerId },
+      select: { id: true, appealStatus: true, appealNote: true },
       data: {
         needsReview: true,
         reviewReason: 'طلب تظلم من الطالب',

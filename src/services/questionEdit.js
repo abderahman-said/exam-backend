@@ -4,7 +4,7 @@ const prisma = require('../prisma');
 const { extractQuestionImage } = require('../utils/files');
 const { hasNoGrade } = require('../utils/gradingState');
 const { readQuestion, gradeDirectly, waitingForReview } = require('./examGrading');
-const { isRubric } = require('./answerGrader');
+const { isRubric, REVIEW } = require('./answerGrader');
 
 const LETTERS = ['أ', 'ب', 'ج', 'د'];
 const round = (n) => Math.round(n * 100) / 100;
@@ -86,6 +86,8 @@ function isTeacherGrade(answer, before) {
 
 /** التغيير المطلوب على إجابة طالب، أو null لو زي ما هي */
 function regrade(answer, before, after) {
+  // إجابة على ورق مش عندنا: مابنصحّحهاش كأنها فاضية
+  if (answer.needsReview && answer.reviewReason === REVIEW.ON_PAPER) return { data: null };
   const keyChanged = before.type === 'ESSAY' ? before.modelAnswer !== after.modelAnswer : before.key !== after.key;
   const ratio = after.degree / before.degree;
   const scaled = () => (ratio === 1 ? null : { degreeEarned: Math.min(after.degree, round(answer.degreeEarned * ratio)) });
