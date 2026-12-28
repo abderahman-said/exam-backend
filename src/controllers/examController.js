@@ -1,5 +1,4 @@
 const prisma = require('../prisma');
-const ExcelJS = require('exceljs');
 const jwt = require('jsonwebtoken');
 const { JWT_SECRET } = require('../middlewares/auth');
 const {
@@ -7,7 +6,8 @@ const {
   isGeneralCode,
   generateUniqueCode,
   createGeneralCode,
-  ensureGeneralCode
+  ensureGeneralCode,
+  generalCodeWhere
 } = require('../utils/accessCodes');
 const { answerSheetOf, examTag } = require('../utils/answerSheet');
 const { readSheet, SheetError } = require('../services/sheetReader');
@@ -339,7 +339,7 @@ exports.getTeacherExams = async (req, res) => {
         groups: {
           include: { group: true }
         },
-        accessCodes: true,
+        accessCodes: { where: generalCodeWhere },
         _count: {
           select: { questions: true, attempts: { where: { isCompleted: true } }, accessCodes: true }
         }
@@ -1104,6 +1104,7 @@ exports.exportToExcel = async (req, res) => {
       return res.status(404).json({ error: 'الامتحان غير موجود' });
     }
 
+    const ExcelJS = require('exceljs'); // تقيلة، فبتتحمّل وقت الحاجة بس
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet('كشف درجات الامتحان', {
       views: [{ rightToLeft: true }]

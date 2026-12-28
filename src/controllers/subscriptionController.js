@@ -18,44 +18,34 @@ exports.getPublicPlans = async (req, res) => {
 // اشتراك المعلم: باقته الحالية، والباقات المتاحة بسعر كل واحدة بالنسبة له
 exports.getTeacherSubscription = async (req, res) => {
   try {
-    const teacher = await prisma.teacher.findUnique({
-      where: { id: req.user.id },
-      include: {
-        payments: {
-          orderBy: { createdAt: 'desc' }
-        }
-      }
-    });
+    // كل اللي مش مستني نتيجة غيره بيتطلب مع بعضه
+    const teacherId = req.user.id;
+    const [teacher, payments, activeStudentsCount, settings, config] = await Promise.all([
+      prisma.teacher.findUnique({ where: { id: teacherId } }),
+      prisma.subscriptionPayment.findMany({ where: { teacherId }, orderBy: { createdAt: 'desc' } }),
+      countActiveStudents(teacherId), // الطلاب المعتمدون (نفس الحسبة المستخدمة في فحص السعة والتجديد)
+      prisma.systemSetting.findUnique({ where: { id: 'default' } }), // حسابات التحصيل
+      getPlatformConfig()
+    ]);
 
     if (!teacher) {
       return res.status(404).json({ error: 'المعلم غير موجود' });
     }
 
-    // الطلاب المعتمدون (نفس الحسبة المستخدمة في فحص السعة والتجديد)
-    const activeStudentsCount = await countActiveStudents(teacher.id);
-    
-    // جلب إعدادات المنصة الرسمية (حسابات التحصيل)
-    let settings = await prisma.systemSetting.findUnique({ where: { id: 'default' } });
-    if (!settings) {
-      settings = await prisma.systemSetting.create({
-        data: {
-          id: 'default',
-          instapayAccount: '',
-          vodafoneCashAccount: '',
-          commissionRate: 10.0
-        }
-      });
-    }
-
-    const [config, hasPaid, essays] = await Promise.all([getPlatformConfig(), hasPaidSubscription(teacher.id), getEssayQuota(teacher.id)]);
     const isExpired = isSubscriptionExpired(teacher);
     const isFree = isOnFreePlan(teacher);
+    const [hasPaid, essays, papersUsed, receipts] = await Promise.all([
+      hasPaidSubscription(teacherId),
+      getEssayQuota(teacherId, { teacher, config }),
+      isFree ? countPapersThisMonth(teacherId) : null,
+      describeReceipts('SUBSCRIPTION', payments)
+    ]);
     const studentLimit = studentLimitOf(teacher, config);
     const availableStudentQuota = Math.max(0, studentLimit - activeStudentsCount);
 
     // تجهيز قنوات السداد الرسمية للمنصة ديناميكياً من إعدادات الأدمن
     const paymentOptions = [];
-    if (settings.instapayAccount) {
+    if (settings?.instapayAccount) {
       paymentOptions.push({
         method: 'INSTAPAY',
         label: 'انستاباي (InstaPay)',
@@ -63,7 +53,7 @@ exports.getTeacherSubscription = async (req, res) => {
         instructions: 'تحويل فوري بدون أي رسوم إضافية لحساب المنصة الرسمي'
       });
     }
-    if (settings.vodafoneCashAccount) {
+    if (settings?.vodafoneCashAccount) {
       paymentOptions.push({
         method: 'VODAFONE_CASH',
         label: 'فودافون كاش (Vodafone Cash)',
@@ -79,8 +69,6 @@ exports.getTeacherSubscription = async (req, res) => {
       tooSmall: plan.students < activeStudentsCount
     }));
 
-    const receipts = await describeReceipts('SUBSCRIPTION', teacher.payments);
-
     return res.json({
       subscription: {
         teacher: { name: teacher.name, phone: teacher.phone, centerName: teacher.centerName || '' },
@@ -94,7 +82,7 @@ exports.getTeacherSubscription = async (req, res) => {
         trialOffer: canStartTrial(teacher, hasPaid, config) ? { days: config.trialDays, students: config.trialStudents } : null,
         freeStudents: config.freeStudents,
         freePapers: config.freePapers,
-        papersUsed: isFree ? await countPapersThisMonth(teacher.id) : null,
+        papersUsed,
         essays: { limit: essays.limit, used: Math.min(essays.used, essays.limit), left: essays.left }, // تصحيح المقالي الشهر ده
         aiMonthlyLimit: isFree ? 0 : config.aiMonthlyLimit,
         status: teacher.subscriptionStatus, // "FREE", "TRIAL", "ACTIVE", "EXPIRED"
@@ -108,7 +96,7 @@ exports.getTeacherSubscription = async (req, res) => {
         availableStudentQuota,
         studentSubscriptionFee: teacher.pricePerStudent || 50.0, // اللي الطالب بيدفعه للمعلم
         paymentOptions,
-        invoices: teacher.payments.map(p => ({ ...p, hasReceipt: receipts.get(p.id).hasReceipt })),
+        invoices: payments.map(p => ({ ...p, hasReceipt: receipts.get(p.id).hasReceipt })),
         // حسابات المعلم الخاصة لاستلام مصاريفه من الطلاب
         teacherCollection: {
           vodafoneCash: teacher.vodafoneCash || '',

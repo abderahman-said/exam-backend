@@ -140,7 +140,14 @@ exports.getMyResult = async (req, res) => {
 exports.getStudentDashboard = async (req, res) => {
   try {
     const studentId = req.user.id;
-    const membershipInclude = {
+    const student = await prisma.student.findUnique({ where: { id: studentId }, include: { group: true } });
+
+    if (!student) {
+      return res.status(404).json({ error: 'الطالب غير موجود' });
+    }
+
+    // نفس الطالب عند كل مدرسينه. إخواته على نفس الرقم مش منهم
+    const matchingStudents = await findMemberships(student, {
       group: {
         include: {
           teacher: {
@@ -148,34 +155,37 @@ exports.getStudentDashboard = async (req, res) => {
               id: true, name: true, centerName: true, phone: true,
               vodafoneCash: true, instapayHandle: true, paymentInstructions: true, pricePerStudent: true
             }
-          },
-          exams: {
-            include: {
-              exam: {
-                include: {
-                  accessCodes: { where: generalCodeWhere, take: 1 },
-                  _count: { select: { questions: true } }
-                }
-              }
-            }
           }
         }
       }
-    };
-    const student = await prisma.student.findUnique({ where: { id: studentId }, include: membershipInclude });
-
-    if (!student) {
-      return res.status(404).json({ error: 'الطالب غير موجود' });
-    }
-
-    // نفس الطالب عند كل مدرسينه. إخواته على نفس الرقم مش منهم
-    const matchingStudents = await findMemberships(student, membershipInclude);
-    const allAttempts = await findOwnAttempts(student, matchingStudents, {
-      include: {
-        exam: { select: ATTEMPT_EXAM },
-        answers: { include: { question: true } }
-      }
     });
+    // طلب انضمام لسه مستني موافقة المدرس: امتحانات مجموعته مابتظهرش
+    const approvedMemberships = matchingStudents.filter(ms => ms.group && ms.status !== 'PENDING');
+    const ownGroup = matchingStudents.find(ms => ms.id === student.id).group;
+
+    const [allAttempts, teacherExams] = await Promise.all([
+      findOwnAttempts(student, matchingStudents, {
+        include: {
+          exam: { select: ATTEMPT_EXAM },
+          answers: { include: { question: true } }
+        }
+      }),
+      // امتحانات مجموعاته، والامتحانات العامة عند نفس المدرسين
+      approvedMemberships.length === 0 ? [] : prisma.exam.findMany({
+        where: {
+          teacherId: { in: [...new Set(approvedMemberships.map(ms => ms.group.teacherId))] },
+          OR: [
+            { groups: { some: { groupId: { in: approvedMemberships.map(ms => ms.groupId) } } } },
+            { groups: { none: {} } }
+          ]
+        },
+        include: {
+          accessCodes: { where: generalCodeWhere, take: 1 },
+          groups: { select: { groupId: true } },
+          _count: { select: { questions: true } }
+        }
+      })
+    ]);
 
     // ورق اتصحّح قبل ما الطالب يبقى ليه حساب: بنربطه بيه
     const unlinked = allAttempts.filter(a => !a.studentId).map(a => a.id);
@@ -185,82 +195,39 @@ exports.getStudentDashboard = async (req, res) => {
 
     const completedExamIds = new Set(allAttempts.filter(a => a.isCompleted).map(a => a.examId));
     
-    // جمع كل الامتحانات المتاحة من جميع مجموعات المعلمين
+    const enrolledGroups = approvedMemberships.map(({ group }) => ({
+      id: group.id,
+      name: group.name,
+      subject: group.subject,
+      teacherName: group.teacher?.name,
+      centerName: group.teacher?.centerName
+    }));
+
+    // امتحانات المجموعات الأول، وبعدها العامة. المادة والمدرس من المجموعة اللي الامتحان جاي منها
     const availableExamsMap = new Map();
-    const enrolledGroups = [];
-
-    matchingStudents.forEach(ms => {
-      // طلب انضمام لسه مستني موافقة المدرس: لا تظهر امتحانات هذه المجموعة
-      if (ms.group && ms.status !== 'PENDING') {
-        enrolledGroups.push({
-          id: ms.group.id,
-          name: ms.group.name,
-          subject: ms.group.subject,
-          teacherName: ms.group.teacher?.name,
-          centerName: ms.group.teacher?.centerName
-        });
-
-        if (Array.isArray(ms.group.exams)) {
-          ms.group.exams.forEach(ge => {
-            if (ge.exam && !isEntryClosed(ge.exam) && !completedExamIds.has(ge.exam.id) && !availableExamsMap.has(ge.exam.id)) {
-              availableExamsMap.set(ge.exam.id, {
-                id: ge.exam.id,
-                title: ge.exam.title,
-                durationMins: ge.exam.durationMins,
-                startsAt: ge.exam.startsAt,
-                endsAt: ge.exam.endsAt,
-                totalDegree: ge.exam.totalDegree,
-                type: ge.exam.type,
-                questionsCount: ge.exam._count?.questions || 0,
-                code: ge.exam.accessCodes?.[0]?.code || 'DIRECT',
-                teacherName: ms.group.teacher?.name,
-                subject: ms.group.subject
-              });
-            }
-          });
-        }
-      }
+    const addExam = (exam, group) => {
+      if (isEntryClosed(exam) || completedExamIds.has(exam.id) || availableExamsMap.has(exam.id)) return;
+      availableExamsMap.set(exam.id, {
+        id: exam.id,
+        title: exam.title,
+        durationMins: exam.durationMins,
+        startsAt: exam.startsAt,
+        endsAt: exam.endsAt,
+        totalDegree: exam.totalDegree,
+        type: exam.type,
+        questionsCount: exam._count?.questions || 0,
+        code: exam.accessCodes?.[0]?.code || 'DIRECT',
+        teacherName: group?.teacher?.name,
+        subject: group?.subject
+      });
+    };
+    approvedMemberships.forEach(({ group }) => {
+      teacherExams.filter(ex => ex.groups.some(g => g.groupId === group.id)).forEach(ex => addExam(ex, group));
     });
-
-    // جلب كل امتحانات المعلمين (سواء الموجهة للمجموعة أو المفتوحة عامة)
-    const approvedMemberships = matchingStudents.filter(ms => ms.status !== 'PENDING');
-    const teacherIds = [...new Set(approvedMemberships.map(ms => ms.group?.teacherId).filter(Boolean))];
-    const groupIds = approvedMemberships.map(ms => ms.groupId).filter(Boolean);
-
-    if (teacherIds.length > 0) {
-      const allTeacherExams = await prisma.exam.findMany({
-        where: {
-          teacherId: { in: teacherIds },
-          OR: [
-            { groups: { some: { groupId: { in: groupIds } } } },
-            { groups: { none: {} } }
-          ]
-        },
-        include: {
-          accessCodes: { where: generalCodeWhere, take: 1 },
-          _count: { select: { questions: true } },
-          teacher: { select: { name: true, centerName: true } }
-        }
-      });
-
-      allTeacherExams.forEach(ex => {
-        if (!isEntryClosed(ex) && !completedExamIds.has(ex.id) && !availableExamsMap.has(ex.id)) {
-          availableExamsMap.set(ex.id, {
-            id: ex.id,
-            title: ex.title,
-            durationMins: ex.durationMins,
-            startsAt: ex.startsAt,
-            endsAt: ex.endsAt,
-            totalDegree: ex.totalDegree,
-            type: ex.type,
-            questionsCount: ex._count?.questions || 0,
-            code: ex.accessCodes?.[0]?.code || 'DIRECT',
-            teacherName: ex.teacher?.name,
-            subject: matchingStudents.find(ms => ms.group?.teacherId === ex.teacherId)?.group?.subject || 'مادة'
-          });
-        }
-      });
-    }
+    teacherExams.filter(ex => ex.groups.length === 0).forEach(ex => {
+      const { group } = approvedMemberships.find(ms => ms.group.teacherId === ex.teacherId);
+      addExam(ex, { ...group, subject: group.subject || 'مادة' });
+    });
 
     // دخله ولسه ماسلّمش: يكمّل نفس المحاولة
     const started = new Set(allAttempts.filter(a => !a.isCompleted).map(a => a.examId));
@@ -370,17 +337,12 @@ exports.getStudentDashboard = async (req, res) => {
       student: {
         id: student.id,
         name: student.name,
-        groupName: student.group.name,
-        subject: student.group.subject,
-        teacherName: student.group.teacher.name,
-        centerName: student.group.teacher.centerName,
+        groupName: ownGroup.name,
+        subject: ownGroup.subject,
+        teacherName: ownGroup.teacher.name,
+        centerName: ownGroup.teacher.centerName,
         enrolledGroups,
-        teacherPaymentInfo: teachersPaymentMap.get(student.group.teacherId) || {
-          vodafoneCash: student.group.teacher?.vodafoneCash || null,
-          instapayHandle: student.group.teacher?.instapayHandle || null,
-          paymentInstructions: student.group.teacher?.paymentInstructions || null,
-          pricePerStudent: student.group.teacher?.pricePerStudent || null
-        }
+        teacherPaymentInfo: teachersPaymentMap.get(ownGroup.teacherId)
       },
       teachersPaymentInfo,
       availableExams,
