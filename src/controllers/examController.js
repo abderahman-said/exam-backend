@@ -530,7 +530,8 @@ exports.getExamDetails = async (req, res) => {
 const ENTRY_CLOSED = 'عفواً، انتهى الموعد المحدد لاستقبال إجابات هذا الامتحان';
 exports.studentJoinExam = async (req, res) => {
   try {
-    const { code, studentName, parentPhone } = req.body;
+    // preview: نعرف هيدخل باسم مين من غير ما الوقت يبدأ. guest: الموبايل عليه حساب حد تاني، فبنمشي بالاسم والرقم المكتوبين
+    const { code, studentName, parentPhone, preview, guest, confirmedName } = req.body;
     if (!code) {
       return res.status(400).json({ error: 'يرجى إدخال كود الامتحان' });
     }
@@ -597,7 +598,7 @@ exports.studentJoinExam = async (req, res) => {
     // 1) من توكن الدخول (لا نثق في studentId القادم من الطلب لأنه قابل للتزوير)
     let studentRecord = null;
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
+    if (!guest && authHeader && authHeader.startsWith('Bearer ')) {
       let decoded = null;
       try {
         decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
@@ -651,6 +652,25 @@ exports.studentJoinExam = async (req, res) => {
 
     if (await hasFinishedExam(exam, studentRecord)) {
       return res.status(403).json({ error: ALREADY_SUBMITTED, alreadySubmitted: true });
+    }
+
+    if (preview) {
+      const open = await prisma.examAttempt.findFirst({
+        where: { examId: exam.id, studentId, isCompleted: false },
+        orderBy: { startedAt: 'desc' }
+      });
+      if (!open && isEntryClosed(exam, now)) return res.status(400).json({ error: ENTRY_CLOSED });
+      return res.json({
+        preview: true,
+        studentName: finalStudentName,
+        resumed: Boolean(open),
+        minutes: open ? Math.ceil(secondsLeft(open, exam) / 60) : minutesAllowed(exam),
+        exam: { title: exam.title, questionsCount: exam.questions.length }
+      });
+    }
+    // الحساب اتغيّر من تاب تاني بعد ما الطالب أكّد اسمه
+    if (confirmedName && confirmedName !== finalStudentName) {
+      return res.status(409).json({ error: 'الحساب اللي على الموبايل اتغيّر. حدّث الصفحة وأكّد اسمك تاني.' });
     }
 
     // الطالب عمل refresh أو النت قطع: بيرجع لنفس محاولته ووقتها بيكمّل. القفل علشان ضغطتين ورا بعض مايعملوش محاولتين
