@@ -5,6 +5,8 @@ const DEFAULT_CONFIG = {
   // WHATSAPP: المعلم يكمّل الاشتراك على واتساب والأدمن يفعّل الباقة | TRANSFER: إشعار تحويل من داخل الموقع
   paymentChannel: 'WHATSAPP',
   whatsappNumber: '',
+  // رقم الدعم اللي بيظهر لأي زائر على الموقع. فاضي: مابيظهرش
+  supportWhatsapp: '',
   // سعر شهري ثابت، والباقة تتعرّف بسعة الطلاب. essays: إجابات مقالي بيصحّحها الذكاء الاصطناعي في الشهر
   plans: [
     { students: 50, price: 250, essays: 50 },
@@ -86,13 +88,13 @@ function parsePlans(value) {
   return plans;
 }
 
-function parseWhatsapp(value) {
-  let digits = String(value || '').replace(/[^0-9]/g, '').replace(/^00/, '');
+const parseWhatsapp = (label) => (value) => {
+  let digits = String(value || '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[^0-9]/g, '').replace(/^00/, '');
   if (!digits) return '';
   if (digits.startsWith('0')) digits = '2' + digits;
-  if (!/^201[0125]\d{8}$/.test(digits)) throw configError('رقم واتساب غير صحيح. اكتبه بالشكل 01XXXXXXXXX');
+  if (!/^201[0125]\d{8}$/.test(digits)) throw configError(`${label} غير صحيح. اكتبه بالشكل 01XXXXXXXXX`);
   return digits;
-}
+};
 
 const parseNumber = (label, min, max, integer = false) => (value) => {
   const n = Number(value);
@@ -107,7 +109,8 @@ const PARSERS = {
     if (!['WHATSAPP', 'TRANSFER'].includes(v)) throw configError('طريقة الاشتراك غير صالحة');
     return v;
   },
-  whatsappNumber: parseWhatsapp,
+  whatsappNumber: parseWhatsapp('رقم واتساب الاشتراكات'),
+  supportWhatsapp: parseWhatsapp('رقم واتساب الدعم'),
   plans: parsePlans,
   trialDays: parseNumber('أيام التجربة', 0, 90, true),
   trialStudents: parseNumber('طلاب التجربة', 1, 1000, true),

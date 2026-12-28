@@ -4,11 +4,11 @@ const { getPlatformConfig } = require('../utils/platformConfig');
 const { getEssayQuota } = require('../utils/essayQuota');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
 
-// الأسعار المعروضة في الصفحة الرئيسية (من غير تسجيل دخول)
+// اللي بيظهر لأي زائر من غير تسجيل دخول: الأسعار ورقم الدعم
 exports.getPublicPlans = async (req, res) => {
   try {
-    const { plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit } = await getPlatformConfig();
-    return res.json({ plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit });
+    const { plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit, supportWhatsapp } = await getPlatformConfig();
+    return res.json({ plans, trialDays, trialStudents, trialEssays, freeStudents, freePapers, freeEssays, aiMonthlyLimit, supportWhatsapp });
   } catch (err) {
     console.error('Public plans error:', err);
     return res.status(500).json({ error: 'فشل جلب الأسعار' });

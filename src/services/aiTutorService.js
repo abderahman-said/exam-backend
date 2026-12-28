@@ -4,13 +4,18 @@
  * 1. Google Gemini (Gemini 1.5 Flash / 2.0 Flash) - الأفضل والأسرع للغة العربية ومجاني
  * 2. OpenAI (GPT-4o-mini / GPT-4o)
  * 3. Groq (Llama-3.3-70b-versatile)
- * مع محرك تربوي احتياطي في حال عدم توفر مفتاح API
+ * لو مفيش خدمة ردّت بنرمي خطأ، ومابنألّفش رد جاهز: الطالب لازم يعرف إن الخدمة واقفة
  */
 
 const fs = require('fs');
 const path = require('path');
 
 const { recordTokens, recordGemini } = require('../utils/aiUsage');
+
+// الموديل اللي مايردش في الوقت ده بنسيبه ونسأل اللي بعده، بدل ما الطالب يستنى من غير رد
+const REPLY_TIMEOUT_MS = 30 * 1000;
+
+const tutorDown = (cause) => Object.assign(new Error(`AI tutor unavailable: ${cause}`), { tutorDown: true });
 
 function cleanAndParseJSON(str) {
   let cleaned = str.trim();
@@ -44,6 +49,7 @@ async function callGeminiAPI(apiKey, prompt) {
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(REPLY_TIMEOUT_MS),
         body: JSON.stringify(payload)
       });
 
@@ -98,87 +104,6 @@ async function callOpenAICompatibleAPI(endpoint, apiKey, model, prompt) {
   if (!rawText) throw new Error('Empty response from AI API');
 
   return cleanAndParseJSON(rawText);
-}
-
-function getFallbackExplanation({
-  questionIndex,
-  studentAnswer,
-  correctAnswer,
-  examTitle,
-  questionText,
-  subject
-}) {
-  let subjectAnalysis = '';
-  let steps = [];
-  let goldenRule = '';
-  let examTip = '';
-
-  const subj = subject || 'عام';
-
-  if (subj.includes('رياض') || subj.includes('ماث')) {
-    subjectAnalysis = `في مادة الرياضيات، الخيار (${studentAnswer || 'فارغ'}) الذي اخترته خطأ شائع جداً ينتج عادة عن التسرع في فك الأقواس، أو نسيان تغيير الإشارة السالبة (-)، أو التبسيط الخاطئ قبل توحيد المقامات. الصواب الدقيق رياضياً هو (${correctAnswer}).`;
-    steps = [
-      `1. قراءة معطيات المسألة رقم (${questionIndex}) بعناية واستخراج المطلوب والمحددات بدقة.`,
-      `2. كتابة القانون أو العلاقة الرياضية المناسبة وتطبيق خطوات التبسيط الجبري/التفاضلي خطوة بخطوة في المسودة.`,
-      `3. التأكد من النتيجة النهائية بالتعويض العكسي للتأكد من مطابقة الخيار (${correctAnswer}).`
-    ];
-    goldenRule = '📐 القاعدة الذهبية في الرياضيات: لا تعتمد على الحساب الذهني المجرد! القلم والورقة هما أمانك الأول من فخاخ الإشارات (+/-).';
-    examTip = '📌 نصيحة امتحان الثانوية: إذا شككت بين خيارين، جرب التعويض بأرقام افتراضية بسيطة للتحقق من صحة الناتج فوراً.';
-  } else if (subj.includes('فيزياء')) {
-    subjectAnalysis = `في مادة الفيزياء، اختيارك (${studentAnswer || 'فارغ'}) كان فخاً كلاسيكياً يقع فيه الكثير من الطلاب نتيجة عدم الانتباه للعلاقة العكسية أو الاتجاهات القياسية. الصواب العلمي هو (${correctAnswer}) لتوافقه مع القانون الفيزيائي الحاكم.`;
-    steps = [
-      `1. تحديد القانون الفيزيائي المعني بالسؤال رقم (${questionIndex}) والعوامل المؤثرة.`,
-      `2. استبعاد البدائل التي تتعارض مع ثوابت الاتجاه (قاعدة اليد اليمنى / لنز) أو مبادئ حفظ الطاقة.`,
-      `3. التأكد من وحدات القياس (SI Units) للوصول إلى النتيجة الصحيحة (${correctAnswer}).`
-    ];
-    goldenRule = '⚡ القاعدة الذهبية في الفيزياء: انتبه دائماً إلى ثبوت باقي العوامل عند دراسة علاقة تناسب طردي أو عكسي.';
-    examTip = '📌 نصيحة امتحان الثانوية: قراءة الرسم البياني وحساب ميل الخط المستقيم (Slope) يحل أكثر من 40% من أفكار الامتحان.';
-  } else if (subj.includes('كيمياء')) {
-    subjectAnalysis = `في مادة الكيمياء، اختيارك (${studentAnswer || 'فارغ'}) حدث غالباً بسبب الخلط بين أعداد التأكسد أو عدم وزن معادلة التفاعل بشكل صحيح. الإجابة الدقيقة علمياً هي (${correctAnswer}).`;
-    steps = [
-      `1. كتابة الصيغ الكيميائية للمركبات والتأكد من وزن المعادلة وشروط التفاعل.`,
-      `2. تطبيق مبدأ لوشاتيليه أو حساب عدد المولات بدقة للتعرف على اتجاه التفاعل.`,
-      `3. اختيار البديل المتطابق مع قواعد التسمية والحسابات الكيميائية وهو (${correctAnswer}).`
-    ];
-    goldenRule = '🧪 القاعدة الذهبية في الكيمياء: لا تبدأ أي حساب كيميائي قبل التأكد 100% من وزن المعادلة وحالات المواد الفيزيائية.';
-    examTip = '📌 نصيحة امتحان الثانوية: السلسلة الكهروكيميائية ومخططات العضوية هما خريطتك الذهنية داخل اللجنة.';
-  } else if (subj.includes('عربي')) {
-    subjectAnalysis = `في اللغة العربية، اختيارك (${studentAnswer || 'فارغ'}) حدث بسبب التشابه اللفظي أو عدم تحديد المحل الإعرابي الدقيق للكلمة داخل السياق. الصواب هو (${correctAnswer}).`;
-    steps = [
-      `1. قراءة الجملة أو البيت الشعري كاملاً لفهم المعنى العام، فالإعراب فرع المعنى.`,
-      `2. تحديد أركان الجملة وتجريدها من الزوائد لمعرفة موقع الكلمة وحالتها الإعرابية.`,
-      `3. استبعاد الخيارات المتناقضة مع القواعد النحوية والبلاغية واختيار (${correctAnswer}).`
-    ];
-    goldenRule = '📖 القاعدة الذهبية في العربي: لا تعرب كلمة مقتطعة من سياقها؛ افهم غرض المتكلم أولاً يتضح لك الإعراب.';
-    examTip = '📌 نصيحة امتحان الثانوية: في القراءة والنصوص المتحررة، اعتمد على الفكرة المحورية لكل فقرة ولا تعتمد على الذاكرة دون مراجعة النص.';
-  } else if (subj.includes('أحياء') || subj.includes('جيولوج')) {
-    subjectAnalysis = `في مادة ${subj}، الخيار (${studentAnswer || 'فارغ'}) يتناقض مع الآلية الفسيولوجية أو التتابع العلمي الصحيح. الصواب العلمي الدقيق هو (${correctAnswer}) لتوافقه التام مع نواتج التعلم المستهدفة.`;
-    steps = [
-      `1. تحليل الرسم التوضيحي أو الحالة المعطاة في السؤال بعناية.`,
-      `2. تتبع التسلسل الحيوي (إفراز الهرمون، مراحل الانقسام، أو أقدمية الطبقات).`,
-      `3. اختيار البديل المتوافق تماماً مع نواتج التعلم المستهدفة وهو (${correctAnswer}).`
-    ];
-    goldenRule = '🧬 القاعدة الذهبية في الأحياء: فكر في وظيفة العضو وتكامله مع أجهزة الجسم قبل اختيار الإجابة.';
-    examTip = '📌 نصيحة امتحان الثانوية: مفاتيح الرسم والبيانات المكتوبة على المخطط هي التي تقودك للإجابة الصحيحة مباشرة.';
-  } else {
-    subjectAnalysis = `الخيار الصحيح هو (${correctAnswer}) لأن فكرة السؤال تعتمد على الفهم والاستنتاج وتجنب الخداع البصري. اختيارك (${studentAnswer || 'فارغ'}) كان مشتتاً شائعاً تم وضعه لقياس دقة الملاحظة.`;
-    steps = [
-      `1. قراءة معطيات السؤال رقم (${questionIndex}) بعناية واستخراج المطلوب بدقة.`,
-      `2. استبعاد الخيارات المتناقضة مع القواعد العلمية الأساسية، مما يترك الخيار (${correctAnswer}) كخيار وحيد سليم.`,
-      `3. التأكد من المنطق النهائي للإجابة قبل الاعتماد.`
-    ];
-    goldenRule = '💡 القاعدة الذهبية: دائماً عند التعامل مع أسئلة الاختيار من متعدد، ركز على ناتج التعلم وليس الكلمات المتشابهة في صياغة السؤال.';
-    examTip = '📌 نصيحة عامة: استراتيجية الاستبعاد (Elimination) ترفع فرصة الإجابة الصحيحة بنسبة تفوق 75% عند الحيرة بين بديلين.';
-  }
-
-  return {
-    analysis: subjectAnalysis,
-    steps,
-    goldenRule,
-    examTip,
-    provider: 'محرك كَنترول التربوي التكيفي',
-    isLiveAI: false
-  };
 }
 
 async function generateAIExplanation({
@@ -280,15 +205,7 @@ async function generateAIExplanation({
     }
   }
 
-  // 4. المحرك التربوي التكيفي البديل
-  return getFallbackExplanation({
-    questionIndex,
-    studentAnswer,
-    correctAnswer,
-    examTitle,
-    questionText,
-    subject
-  });
+  throw tutorDown('no provider explained the question');
 }
 
 function updateApiKeyConfig({ geminiKey, openaiKey }) {
@@ -330,7 +247,7 @@ function getAIConfigStatus() {
     hasGroq: Boolean(process.env.GROQ_API_KEY),
     activeProvider: process.env.GEMINI_API_KEY 
       ? 'Google Gemini 1.5 Flash' 
-      : (process.env.OPENAI_API_KEY ? 'OpenAI GPT-4o-mini' : (process.env.GROQ_API_KEY ? 'Groq Llama 3.3' : 'محرك كَنترول الذاتي'))
+      : (process.env.OPENAI_API_KEY ? 'OpenAI GPT-4o-mini' : (process.env.GROQ_API_KEY ? 'Groq Llama 3.3' : null))
   };
 }
 
@@ -395,8 +312,6 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
 async function chatWithAITutor({
   message,
   history = [],
-  studentName = 'يا بطل',
-  subject = 'الفيزياء',
   contextQuestion = null
 }) {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -413,7 +328,7 @@ async function chatWithAITutor({
     } catch(e) {}
   }
 
-  const systemPrompt = `أنت «مستر كَنترول الذكي» 👨‍🏫🤖، المعلم الخصوصي ومساعد المذاكرة الذكي للطالب (${studentName}) في منصة «كَنترول (Kontrol)» التعليمية بمصر.
+  const systemPrompt = `أنت «مستر كَنترول الذكي» 👨‍🏫🤖، المعلم الخصوصي ومساعد المذاكرة الذكي للطالب في منصة «كَنترول (Kontrol)» التعليمية بمصر.
 
 أنت معلم عبقري شامل لكافة المواد الدراسية في المناهج المصرية (الفيزياء، الكيمياء، الأحياء، الرياضيات والجبر والهندسة والتفاضل، اللغة العربية والنحو والبلاغة، اللغة الإنجليزية، الجيولوجيا، التاريخ، الجغرافيا، الفلسفة والمنطق).
 
@@ -428,7 +343,8 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
 3. اكتب المعادلات والقوانين الرياضية والفيزيائية بوضوح (استخدم $ للرموز مثل $V = I \\times R$).
 4. رتب إجاباتك دائماً في نقاط وعناوين واضحة واستخدم الإيموجي المناسب لجعل المذاكرة ممتعة وغير مملة.
 5. في نهاية كل شرح، اسأل الطالب سؤالاً تفاعلياً قصيراً أو قدم له نصيحة امتحانية ذكية ("تريكة امتحان") للتأكد من استيعابه.
-6. إذا شكرك الطالب أو سلم عليك، رد عليه بحفاوة وتشجيع وأشعره أنه في بيئة آمنة للمذاكرة والسؤال عن أي شيء مهما كان بسيطاً.`;
+6. إذا شكرك الطالب أو سلم عليك، رد عليه بحفاوة وتشجيع وأشعره أنه في بيئة آمنة للمذاكرة والسؤال عن أي شيء مهما كان بسيطاً.
+7. أنت لا تعرف اسم الطالب: لا تخترع له اسماً ولا تطلب منه اسمه أو رقمه أو أي بيانات شخصية.`;
 
   // تجهيز سياق المحادثة التاريخية
   const geminiContents = [];
@@ -449,6 +365,7 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
   });
 
   const models = ['gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-3.8-flash'];
+  let lastProblem = 'GEMINI_API_KEY is missing';
 
   if (apiKey) {
     for (const model of models) {
@@ -467,10 +384,13 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(REPLY_TIMEOUT_MS),
           body: JSON.stringify(payload)
         });
 
         if (!res.ok) {
+          lastProblem = `${model} ${res.status}`;
+          console.warn(`Chat model ${lastProblem}: ${(await res.text()).slice(0, 300)}`);
           continue;
         }
 
@@ -484,18 +404,15 @@ ${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه ال�
             isLiveAI: true
           };
         }
+        lastProblem = `${model} empty reply`;
       } catch (e) {
+        lastProblem = `${model} ${e.message}`;
         console.warn(`Chat model ${model} failed:`, e.message);
       }
     }
   }
 
-  // رد تربوي احتياطي
-  return {
-    reply: `أهلاً بك يا ${studentName}! 👨‍🏫 سؤالك ممتاز ومهم جداً في مادة ${subject}. بخصوص "${message}": في امتحانات المنهج المصري ركز دائماً على ربط القانون بالظاهرة الفيزيائية واستبعاد الإجابات غير المنطقية أولاً. اكتب لي الجزء المحدد اللي حاسس إنه مش واضح وهشرحهولك بمثال عملي من الواقع فوراً! 💪✨`,
-    provider: 'محرك كَنترول الاحتياطي',
-    isLiveAI: false
-  };
+  throw tutorDown(lastProblem);
 }
 
 function visionError(code, message) {
