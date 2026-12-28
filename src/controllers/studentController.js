@@ -26,6 +26,9 @@ const { getPlatformConfig } = require('../utils/platformConfig');
 const { AI_KIND, trackAI, remainingStudentAI } = require('../utils/aiUsage');
 const { isOnFreePlan } = require('../utils/subscription');
 
+// الخدمة ماردتش: الطالب يعرف كده بوضوح، ومايوصلوش كلام جاهز على إنه شرح لسؤاله
+const TUTOR_DOWN = 'مستر كَنترول مش قادر يرد دلوقتي. جرّب تاني بعد شوية، أو اسأل مدرسك.';
+
 // حد الشرح والشات الشهري لكل طالب، من إعدادات المنصة
 async function checkStudentAI(studentId) {
   const [{ aiMonthlyLimit }, student] = await Promise.all([
@@ -428,6 +431,10 @@ exports.aiExplainQuestion = async (req, res) => {
 
     return res.json({ success: true, explanation });
   } catch (err) {
+    if (err.tutorDown) {
+      console.warn(err.message);
+      return res.status(503).json({ error: TUTOR_DOWN, tutorDown: true });
+    }
     console.error('AI explanation error:', err);
     return res.status(500).json({ error: 'فشل توليد شرح الذكاء الاصطناعي' });
   }
@@ -469,7 +476,7 @@ exports.aiChat = async (req, res) => {
       return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
     }
 
-    const { message, history = [], subject, contextQuestion } = req.body;
+    const { message, history = [], contextQuestion } = req.body;
     if (!message || !message.trim()) {
       return res.status(400).json({ error: 'رسالة السؤال مطلوبة' });
     }
@@ -479,24 +486,10 @@ exports.aiChat = async (req, res) => {
       return res.status(429).json({ error: access.message, remaining: 0 });
     }
 
-    // جلب بيانات الطالب
-    const student = await prisma.student.findUnique({
-      where: { id: req.user.id },
-      include: {
-        group: {
-          select: { name: true, subject: true }
-        }
-      }
-    });
-
-    const studentName = student?.name || req.user.name || 'يا بطل';
-    const activeSubject = subject || student?.group?.subject || 'الفيزياء';
-
+    // اسم الطالب مابيتبعتش: الشات بيروح لشركة بره المنصة
     const result = await trackAI({ kind: AI_KIND.CHAT, teacherId: access.teacherId, studentId: req.user.id }, () => chatWithAITutor({
       message: message.trim(),
       history,
-      studentName,
-      subject: activeSubject,
       contextQuestion
     }));
 
@@ -505,10 +498,14 @@ exports.aiChat = async (req, res) => {
       reply: result.reply,
       provider: result.provider,
       isLiveAI: result.isLiveAI,
-      remainingQuota: Math.min(quotaCheck.remaining, access.remaining - (result.isLiveAI ? 1 : 0)),
+      remainingQuota: Math.min(quotaCheck.remaining, access.remaining - 1),
       timestamp: new Date().toISOString()
     });
   } catch (err) {
+    if (err.tutorDown) {
+      console.warn(err.message);
+      return res.status(503).json({ error: TUTOR_DOWN, tutorDown: true });
+    }
     console.error('AI Chat Error:', err);
     return res.status(500).json({ error: 'تعذر التواصل مع المعلم الذكي حالياً، يرجى المحاولة بعد قليل.' });
   }
