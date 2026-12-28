@@ -2,18 +2,15 @@
 // رقم ولي الأمر مشترك بين الإخوة، والاسم بيتكرر بين طلبة مختلفين، فواحد منهم لوحده مش كفاية
 const prisma = require('../prisma');
 const { firstNamesDiffer } = require('./subscription');
+const { normalizePhone } = require('./phone');
 
 // توليد جميع صيغ رقم الهاتف المحتملة لمطابقة تامة
 function getPhoneVariants(phone) {
   if (!phone) return [];
   const raw = String(phone).trim();
+  // الأرقام العربية (٠١٠…) والرقم من غير الصفر بيتوحّدوا الأول
+  const standard = normalizePhone(raw).replace(/[^0-9]/g, '');
   const digits = raw.replace(/[^0-9]/g, '');
-  let standard = digits;
-  if (digits.startsWith('20') && digits.length === 12) {
-    standard = '0' + digits.substring(2);
-  } else if (digits.startsWith('0020') && digits.length === 14) {
-    standard = '0' + digits.substring(4);
-  }
   const variants = new Set([raw, digits, standard]);
   if (standard.startsWith('0') && standard.length === 11) {
     variants.add(standard.substring(1));

@@ -189,7 +189,7 @@ exports.activatePlan = async (req, res) => {
     }
 
     return res.status(201).json({
-      message: `تم تفعيل الباقة لـ ${teacher.name}: لحد ${result.teacher.studentLimit} طالب، حتى ${result.teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG')}.`,
+      message: `تم تفعيل الباقة لـ ${teacher.name}: لحد ${result.teacher.studentLimit} طالب، حتى ${result.teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG', { timeZone: 'Africa/Cairo' })}.`,
       payment: result.payment
     });
   } catch (err) {
@@ -387,7 +387,7 @@ exports.updatePaymentStatus = async (req, res) => {
     const activeStudents = await countActiveStudents(teacher.id);
     let message = isTopup
       ? `تم اعتماد زيادة ${payment.studentCount} طالب. السعة الآن: ${limit} طالب.`
-      : `تم اعتماد التجديد. السعة الآن: ${limit} طالب، والاشتراك ساري حتى ${teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG')}.`;
+      : `تم اعتماد التجديد. السعة الآن: ${limit} طالب، والاشتراك ساري حتى ${teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG', { timeZone: 'Africa/Cairo' })}.`;
     if (activeStudents > limit) {
       message += ` تنبيه: عند المعلم ${activeStudents} طالب، ولازم يرقّي الباقة قبل ما يقدر ينشئ امتحانات.`;
     }

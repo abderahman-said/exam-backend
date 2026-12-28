@@ -3,7 +3,7 @@ const { REVIEW } = require('../services/answerGrader');
 const { isConfigured } = require('../services/gemini');
 
 // إجابات من غير درجة خالص. غير اللي ليها درجة مقترحة مستنية المدرس يأكّدها
-const NO_GRADE = [REVIEW.UNAVAILABLE, REVIEW.LIMIT, REVIEW.UNREADABLE];
+const NO_GRADE = [REVIEW.UNAVAILABLE, REVIEW.LIMIT, REVIEW.UNREADABLE, REVIEW.ON_PAPER];
 // بعد كده مابنحاولش لوحدنا، والمدرس يقدر يصحّحها من عنده
 const RETRY_DAYS = 7;
 

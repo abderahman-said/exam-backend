@@ -79,13 +79,14 @@ app.get('/api/health', async (req, res) => {
       dbStatus = 'no_DATABASE_URL_provided';
     }
   } catch (err) {
-    dbError = err.message;
+    dbError = 'unreachable';
+    console.error('Health check database error:', err);
   }
   res.json({
     status: 'ok',
     service: 'Kontrol SaaS Engine',
     database: dbStatus,
-    dbError: dbError ? dbError.substring(0, 120) : null,
+    dbError: dbError,
     hasDbUrl: !!process.env.DATABASE_URL,
     time: new Date().toISOString()
   });
@@ -182,9 +183,11 @@ app.use((err, req, res, next) => {
   if (err.name === 'MulterError') {
     return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'الملف أكبر من 4 ميجا. صغّره وارفعه تاني.' : 'الملف مااترفعش. حدّث الصفحة وجرّب تاني.' });
   }
-  return res.status(err.status || 500).json({
-    error: err.message || 'حدث خطأ غير متوقع في خادم المنصة'
-  });
+  // أخطاؤنا المكتوبة للمستخدم معاها status. غيرها تفاصيل داخلية مكانها السجل بس
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'الصورة أو الملف أكبر من المسموح. صغّره وجرّب تاني.' });
+  if (err.type) return res.status(400).json({ error: 'الطلب ناقص أو مش مفهوم. حدّث الصفحة وجرّب تاني.' });
+  if (err.status >= 400 && err.status < 500 && /[\u0600-\u06FF]/.test(err.message)) return res.status(err.status).json({ error: err.message });
+  return res.status(500).json({ error: 'حصلت مشكلة عندنا. جرّب تاني بعد شوية.' });
 });
 
 if (!process.env.VERCEL) {

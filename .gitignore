@@ -11,3 +11,6 @@ scratch/
 .claude/
 .cursor/
 .devin/
+
+# ملف أسرار محلي من غير نقطة في أوله
+/env

@@ -12,6 +12,8 @@ function normalizePhone(input) {
   else if (str.startsWith('0020')) str = '0' + str.slice(4);
   else if (str.startsWith('20') && str.length === 12) str = '0' + str.slice(2);
   else if (str.length === 10 && str.startsWith('1')) str = '0' + str;
+  // «+20 010…»: كود الدولة ومعاه الصفر
+  if (/^001\d{9}$/.test(str)) str = str.slice(1);
 
   return str;
 }

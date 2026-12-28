@@ -8,6 +8,24 @@ const { passwordProblem, temporaryPassword, hashTemporary, defaultHashes } = req
 const { readStudentSheet } = require('../utils/studentSheet');
 
 const readPhone = (value) => normalizePhone(value).replace(/[^0-9]/g, '');
+/** نفس الطالب: نفس الاسم (مهما اختلفت الهمزات والمسافات) ونفس رقم ولي الأمر */
+const studentKey = ({ name, parentPhone }) => `${String(name).trim().replace(/\s+/g, ' ').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')}|${parentPhone}`;
+
+/** من غير المتكرر في القايمة ولا المتضاف قبل كده في المجموعة: ضغطة مرتين أو نفس الملف مايعملوش طلاب مكررين */
+async function onlyNew(groupId, students) {
+  const saved = await prisma.student.findMany({ where: { groupId, status: 'APPROVED' }, select: { name: true, parentPhone: true } });
+  const seen = new Set(saved.map(studentKey));
+  return students.filter((s) => {
+    const key = studentKey(s);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+const ALL_ADDED = 'الطلاب دول متضافين في المجموعة من قبل كده.';
+const skippedNote = (skipped) => (skipped > 0 ? ` و${skipped} كانوا متضافين من قبل.` : '');
+
 const safeStudent = ({ passwordHash, ...student }) => student;
 
 /** بيانات طالب من الفورم: الاسم والأرقام نضيفة، أو رسالة خطأ */
@@ -239,6 +257,10 @@ exports.addStudent = async (req, res) => {
       });
     }
 
+    if ((await onlyNew(groupId, [details])).length === 0) {
+      return res.status(409).json({ error: `${details.name} متضاف في المجموعة دي بنفس رقم ولي الأمر.` });
+    }
+
     const { rows, credentials } = await withPasswords([details]);
     const student = await prisma.student.create({ data: { ...rows[0], groupId } });
 
@@ -280,12 +302,6 @@ exports.addStudentsBatch = async (req, res) => {
     const studentLimit = await getStudentLimit(teacher);
     const availableSlots = Math.max(0, studentLimit - activeStudentsCount);
 
-    if (students.length > availableSlots) {
-      return res.status(403).json({
-        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلاب المطلوب إضافتهم (${students.length} طالب). رقّي الباقة من صفحة «الاشتراك».`
-      });
-    }
-
     const ready = [];
     for (const s of students) {
       if (!s?.name || !(s.parentPhone || s.studentPhone)) continue;
@@ -294,10 +310,17 @@ exports.addStudentsBatch = async (req, res) => {
       ready.push(student);
     }
     if (ready.length === 0) return res.status(400).json({ error: 'يرجى إرسال قائمة طلاب صالحة' });
-    const { rows, credentials } = await withPasswords(ready);
+    const fresh = await onlyNew(groupId, ready);
+    if (fresh.length === 0) return res.status(409).json({ error: ALL_ADDED });
+    if (fresh.length > availableSlots) {
+      return res.status(403).json({
+        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلاب المطلوب إضافتهم (${fresh.length} طالب). رقّي الباقة من صفحة «الاشتراك».`
+      });
+    }
+    const { rows, credentials } = await withPasswords(fresh);
     const { count } = await prisma.student.createMany({ data: rows.map(s => ({ ...s, groupId })) });
 
-    return res.status(201).json({ message: `تمت إضافة ${count} طالب بنجاح!`, count, credentials });
+    return res.status(201).json({ message: `اتضاف ${count} طالب.${skippedNote(ready.length - count)}`, count, skipped: ready.length - count, credentials });
   } catch (err) {
     console.error('Batch add students error:', err);
     return res.status(500).json({ error: 'فشل استيراد قائمة الطلاب' });
@@ -307,9 +330,19 @@ exports.addStudentsBatch = async (req, res) => {
 exports.deleteGroup = async (req, res) => {
   try {
     const { id } = req.params;
-    await prisma.group.deleteMany({
-      where: { id, teacherId: req.user.id }
-    });
+    const now = new Date();
+    // امتحان مجموعته الوحيدة اتحذفت كان بيبقى «عام» ويظهر لكل طلاب المدرس، فبيتقفل
+    await prisma.$transaction([
+      prisma.exam.updateMany({
+        where: {
+          teacherId: req.user.id,
+          AND: [{ groups: { some: { groupId: id } } }, { groups: { every: { groupId: id } } }],
+          OR: [{ endsAt: null }, { endsAt: { gt: now } }]
+        },
+        data: { endsAt: now }
+      }),
+      prisma.group.deleteMany({ where: { id, teacherId: req.user.id } })
+    ]);
     return res.json({ message: 'تم حذف المجموعة بنجاح' });
   } catch (err) {
     return res.status(500).json({ error: 'فشل حذف المجموعة' });
@@ -535,7 +568,9 @@ exports.importStudentsExcel = async (req, res) => {
       return res.status(403).json({ error: 'غير مصرح بالإضافة لهذه المجموعة' });
     }
 
-    const students = await readStudentSheet(req.file);
+    const listed = await readStudentSheet(req.file);
+    const students = await onlyNew(groupId, listed);
+    if (students.length === 0) return res.status(409).json({ error: ALL_ADDED });
 
     // فحص الرصيد المتبقي
     const teacher = await prisma.teacher.findUnique({
@@ -569,7 +604,7 @@ exports.importStudentsExcel = async (req, res) => {
       }))
     });
 
-    return res.status(201).json({ message: `تم استيراد ${count} طالب بنجاح من ملف الإكسل!`, count, credentials });
+    return res.status(201).json({ message: `اتضاف ${count} طالب من الملف.${skippedNote(listed.length - count)}`, count, skipped: listed.length - count, credentials });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('Import excel error:', err);
@@ -608,6 +643,6 @@ exports.aiExtractStudents = async (req, res) => {
     });
   } catch (err) {
     console.error('AI Extract students error:', err);
-    return res.status(500).json({ error: err.message || 'فشل استخراج الطلاب بالذكاء الاصطناعي' });
+    return res.status(500).json({ error: 'مقدرناش نقرا الكشف دلوقتي. جرّب تاني بعد شوية، أو الصق الأسماء بنفسك.' });
   }
 };
