@@ -5,8 +5,8 @@ const DEFAULT_CONFIG = {
   // WHATSAPP: المعلم يكمّل الاشتراك على واتساب والأدمن يفعّل الباقة | TRANSFER: إشعار تحويل من داخل الموقع
   paymentChannel: 'WHATSAPP',
   whatsappNumber: '',
-  // رقم الدعم اللي بيظهر لأي زائر على الموقع. فاضي: مابيظهرش
-  supportWhatsapp: '',
+  // رقم الدعم اللي بيظهر لأي زائر على الموقع. الأدمن يقدر يغيّره من الإعدادات، ولو سابه فاضي بيرجع لده
+  supportWhatsapp: '201552323225',
   // سعر شهري ثابت، والباقة تتعرّف بسعة الطلاب. essays: إجابات مقالي بيصحّحها الذكاء الاصطناعي في الشهر
   plans: [
     { students: 50, price: 250, essays: 50 },
@@ -49,7 +49,7 @@ async function getPlatformConfig() {
   try {
     const row = await prisma.platformConfig.findUnique({ where: { id: 'default' } });
     const config = { ...DEFAULT_CONFIG, ...withoutOldPrices(row?.data || {}) };
-    return { ...config, plans: config.plans.map(withEssays) };
+    return { ...config, supportWhatsapp: config.supportWhatsapp || DEFAULT_CONFIG.supportWhatsapp, plans: config.plans.map(withEssays) };
   } catch (err) {
     if (!isMissingTable(err)) throw err;
     console.warn('PlatformConfig table is missing, run: npx prisma db push');
