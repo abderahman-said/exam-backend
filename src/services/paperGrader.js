@@ -226,7 +226,7 @@ const needsThird = (first, second) => {
 /* ============ الورقة ============ */
 
 /** أول count قراءات من موديلات مختلفة، في حدود maxMs. أقل منهم لو الباقي وقع أو اتأخر، وبترمي خطأ لو مفيش ولا واحدة */
-function collectLooks(count, models, look, maxMs = LOOK_MS + CONFIRM_MS) {
+function collectLooks(count, models, look, maxMs = LOOK_MS + CONFIRM_MS, nextAfterMs = NEXT_AFTER_MS) {
   const queue = [...models];
   const done = [];
   return new Promise((resolve, reject) => {
@@ -263,7 +263,7 @@ function collectLooks(count, models, look, maxMs = LOOK_MS + CONFIRM_MS) {
         if (running === 0 && queue.length === 0) finish();
       });
       clearTimeout(nextTimer);
-      nextTimer = setTimeout(start, NEXT_AFTER_MS);
+      nextTimer = setTimeout(start, nextAfterMs);
     };
     lastTimer = setTimeout(finish, maxMs);
     for (let i = 0; i < count; i++) start();
