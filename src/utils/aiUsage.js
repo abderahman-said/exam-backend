@@ -3,7 +3,7 @@ const prisma = require('../prisma');
 const { isMissingTable } = require('./platformConfig');
 const { startOfMonth } = require('./subscription');
 
-const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', ESSAY: 'ESSAY', EXTRACT: 'EXTRACT' };
+const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', ESSAY: 'ESSAY', EXTRACT: 'EXTRACT', ASSIST: 'ASSIST' };
 const STUDENT_KINDS = [AI_KIND.CHAT, AI_KIND.EXPLAIN];
 
 const storage = new AsyncLocalStorage();
