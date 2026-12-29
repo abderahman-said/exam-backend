@@ -321,4 +321,4 @@ async function gradePaper(pages, { teacherKey = '', defaultDegree = 1, deadline 
   };
 }
 
-module.exports = { gradePaper, preparePage, mergeLooks, readItem };
+module.exports = { gradePaper, preparePage, mergeLooks, readItem, collectLooks, agree, roundTo, isLite, MODELS, REVIEW };
