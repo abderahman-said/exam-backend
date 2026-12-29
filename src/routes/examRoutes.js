@@ -15,6 +15,7 @@ router.get('/reports/parent/:attemptId', examController.getParentReport);
 
 // مسارات المعلم المحمية بـ Auth وسعة الباقة
 router.post('/ai-grade-essay', requireActiveTeacher, uploadImage.single('answerImage'), examController.aiGradeEssay);
+router.post('/ai-grade-paper', requireActiveTeacher, examController.aiGradePaper);
 router.post('/ai-extract-questions', requirePaidPlan, uploadImage.single('paperImage'), examController.aiExtractQuestions);
 router.post('/ai-check-key', requirePaidPlan, examController.aiCheckKey);
 router.patch('/attempts/:attemptId/answers/:answerId', requireAuth, examController.updateStudentAnswerGrade);

@@ -15,6 +15,7 @@ const { SHEET_PAGE_SIZE, sheetPages, MODEL_LABELS, normalizeModelCode, questions
 const crypto = require('crypto');
 const { recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
 const { extractQuestions } = require('../services/questionExtractor');
+const { gradePaper, preparePage } = require('../services/paperGrader');
 const { gradeEssays, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
 const {
   readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, examRubrics, sumDegrees
@@ -1748,15 +1749,7 @@ exports.aiGradeEssay = async (req, res) => {
     }
 
     const [usageId] = await reserveEssays(req.user.id, 1);
-    if (!usageId) {
-      const { limit, isTrial } = await getEssayQuota(req.user.id);
-      return res.status(403).json({
-        error: isTrial
-          ? `خلّصت تصحيح المقالي المتاح في التجربة (${limit}). صحّحها بنفسك، أو اختار باقة من صفحة «الاشتراك».`
-          : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
-        essayLimitReached: true
-      });
-    }
+    if (!usageId) return sendEssayLimit(res, req.user.id);
     const [graded] = await trackEssays([usageId], async () => gradeEssays([{ ...essay, rubric: await prepareRubric() }], { subject: essay.subject, deadline }));
     if (graded.reviewReason === REVIEW.UNAVAILABLE) return sendGradingUnavailable(res);
     if (graded.graded === false) {
@@ -1766,6 +1759,52 @@ exports.aiGradeEssay = async (req, res) => {
   } catch (err) {
     console.error('AI Essay Grading Error:', err);
     return res.status(500).json({ error: 'فشل تصحيح الإجابة. جرّب تاني.' });
+  }
+};
+
+async function sendEssayLimit(res, teacherId) {
+  const { limit, isTrial } = await getEssayQuota(teacherId);
+  return res.status(403).json({
+    error: isTrial
+      ? `خلّصت تصحيح المقالي المتاح في التجربة (${limit}). صحّحها بنفسك، أو اختار باقة من صفحة «الاشتراك».`
+      : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
+    essayLimitReached: true
+  });
+}
+
+// ورقة امتحان كاملة من صورتها. الورقة بتتحسب إجابة واحدة من رصيد المقالي، مهما كان عدد أسئلتها
+const PAPER_MS = 150 * 1000;
+const MAX_PAPER_PAGES = 4;
+exports.aiGradePaper = async (req, res) => {
+  try {
+    if (!isAIConfigured()) {
+      return res.status(503).json({ error: 'التصحيح بالذكاء الاصطناعي مش متفعّل على الموقع. صحّح الورقة بنفسك.' });
+    }
+    const deadline = Date.now() + PAPER_MS;
+    const images = Array.isArray(req.body.images) ? req.body.images.filter(Boolean) : [];
+    if (images.length === 0) return res.status(400).json({ error: 'صوّر ورقة الطالب أو ارفعها الأول' });
+    if (images.length > MAX_PAPER_PAGES) return res.status(400).json({ error: `الورقة لحد ${MAX_PAPER_PAGES} صفحات في المرة.` });
+    const pages = await Promise.all(images.map(image => preparePage(Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'))));
+
+    const [usageId] = await reserveEssays(req.user.id, 1);
+    if (!usageId) return sendEssayLimit(res, req.user.id);
+    const [paper] = await trackEssays([usageId], async () => {
+      const graded = await gradePaper(pages, {
+        teacherKey: String(req.body.modelAnswer || '').slice(0, 8000),
+        defaultDegree: Math.min(100, Math.max(0.25, parseFloat(req.body.questionDegree) || 1)),
+        deadline
+      });
+      return [{ ...graded, graded: graded.items.length > 0 }]; // false: بترجع لرصيده
+    });
+    if (!paper.graded) {
+      return res.status(422).json({ error: 'مالقيناش أسئلة مقروءة في الصورة، فمفيش درجة اتحسبت. صوّر الورقة كاملة في إضاءة أحسن.' });
+    }
+    const { graded: _graded, ...data } = paper;
+    return res.json({ success: true, paper: data });
+  } catch (err) {
+    if (sendFileError(res, err)) return undefined;
+    console.error('AI Paper Grading Error:', err.message);
+    return sendGradingUnavailable(res);
   }
 };
 
