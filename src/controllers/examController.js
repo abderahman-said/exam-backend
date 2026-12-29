@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const { recognizeBubbleSheetWithVision } = require('../services/aiTutorService');
 const { extractQuestions } = require('../services/questionExtractor');
 const { gradePaper, preparePage } = require('../services/paperGrader');
+const { gradeWithKey } = require('../services/keyedPaper');
 const { gradeEssays, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
 const {
   readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, examRubrics, sumDegrees
@@ -156,6 +157,7 @@ exports.createExam = async (req, res) => {
       quickKey = '',
       quickDegrees = '', // درجة كل سؤال في البابل شيت بنفس ترتيب المفتاح
       questionsData = [], // في حالة الأسئلة المكتوبة يدوياً
+      paperOnly = false, // مرجع لتصحيح الورق بس: مقفول على الطلبة من أوله
       startsAt,
       endsAt
     } = req.body;
@@ -244,7 +246,7 @@ exports.createExam = async (req, res) => {
 
     // المجموعات المختارة، وكود لكل طالب فيها، وكود عام للمجموعة كلها
     let groupIdsArray = [...new Set(await ownGroupIds(req.user.id, groupIds))];
-    if (groupIdsArray.length === 0) {
+    if (groupIdsArray.length === 0 && !paperOnly) {
       groupIdsArray = (await prisma.group.findMany({ where: { teacherId: req.user.id }, select: { id: true } })).map(g => g.id);
     }
     const students = await prisma.student.findMany({ where: { groupId: { in: groupIdsArray } }, select: { name: true } });
@@ -261,7 +263,7 @@ exports.createExam = async (req, res) => {
         showAnswers,
         totalDegree,
         startsAt: parseStart(startsAt, endsAt),
-        endsAt: parseDeadline(endsAt),
+        endsAt: paperOnly ? new Date(Date.now() - 60 * 60 * 1000) : parseDeadline(endsAt),
         teacherId: req.user.id,
         questions: {
           create: questionsToCreate
@@ -1416,6 +1418,19 @@ async function findSavedPapers(examId, name, phone) {
   });
 }
 
+/** ورقة مصحّحة لطالب. القديمة بتتشال والجديدة بتتسجل بإجاباتها مع بعض، يا كله يا بلاش */
+const savePaper = (exam, { name, phone, score, answers, saved }) => prisma.$transaction(async (tx) => {
+  if (saved.length > 0) await tx.examAttempt.deleteMany({ where: { id: { in: saved.map(a => a.id) } } });
+  const created = await tx.examAttempt.create({
+    data: {
+      examId: exam.id, studentName: name, parentPhone: phone, score, totalDegree: exam.totalDegree,
+      isCompleted: true, submittedAt: new Date(), tabSwitchCount: 0 // ورقي
+    }
+  });
+  await tx.studentAnswer.createMany({ data: answers.map(a => ({ ...a, attemptId: created.id })) });
+  return created;
+});
+
 // أقل من كده نطلب من المعلم يراجع القراءة قبل التسجيل
 const MIN_SCAN_CONFIDENCE = 70;
 
@@ -1642,24 +1657,7 @@ exports.omrScanSubmit = async (req, res) => {
 
     score = Math.round(score * 100) / 100;
 
-    // القديمة بتتشال والجديدة بتتسجل بإجاباتها مع بعض، يا كله يا بلاش
-    const attempt = await prisma.$transaction(async (tx) => {
-      if (saved.length > 0) await tx.examAttempt.deleteMany({ where: { id: { in: saved.map(a => a.id) } } });
-      const created = await tx.examAttempt.create({
-        data: {
-          examId: exam.id,
-          studentName: name,
-          parentPhone: phone,
-          score,
-          totalDegree: exam.totalDegree,
-          isCompleted: true,
-          submittedAt: new Date(),
-          tabSwitchCount: 0 // ورقي
-        }
-      });
-      await tx.studentAnswer.createMany({ data: answersToCreate.map(a => ({ ...a, attemptId: created.id })) });
-      return created;
-    });
+    const attempt = await savePaper(exam, { name, phone, score, answers: answersToCreate, saved });
 
     if (visionResult) {
       await logScanReading({ ...scanLog, outcome: 'AUTO', answers });
@@ -1817,7 +1815,7 @@ async function gradeOwnSheet(pages, teacherId) {
     const right = bonus.has(row.id) || (isChoice && Boolean(given) && normalizeArabicText(given) === normalizeArabicText(question.key));
     const reviewReason = bonus.has(row.id) ? null : !isChoice ? REVIEW.ON_PAPER : doubts.has(i + 1) ? 'تظليل خفيف أو أكتر من دايرة' : null;
     return {
-      id: i + 1, section: 1, sectionTitle: '', number: String(i + 1), type: question.type, text: question.text,
+      id: i + 1, questionId: row.id, answer: given || '', section: 1, sectionTitle: '', number: String(i + 1), type: question.type, text: question.text,
       studentAnswer: given && named(given), correctAnswer: isChoice ? named(question.key) : question.modelAnswer, note: '',
       degree: row.degree, awarded: right ? row.degree : 0, needsReview: Boolean(reviewReason), reviewReason
     };
@@ -1872,6 +1870,136 @@ exports.aiGradePaper = async (req, res) => {
     }
     console.error('AI Paper Grading Error:', err.message);
     return sendGradingUnavailable(res);
+  }
+};
+
+// ==========================================================
+// ورق فصل كامل على مرجع واحد: أسئلة الامتحان وإجاباتها المحفوظة
+// ==========================================================
+
+const paperExam = (req) => prisma.exam.findFirst({
+  where: { id: req.params.id, teacherId: req.user.id },
+  include: { questions: { orderBy: { questionIndex: 'asc' } }, groups: { select: { groupId: true } } }
+});
+
+const paperStudents = (exam) => {
+  const examGroups = exam.groups.map(g => g.groupId);
+  return prisma.student.findMany({
+    where: { status: 'APPROVED', group: { teacherId: exam.teacherId }, ...(examGroups.length > 0 ? { groupId: { in: examGroups } } : {}) },
+    select: { name: true, parentPhone: true }, orderBy: { name: 'asc' }
+  });
+};
+
+// المرجع زي ما المدرس هيشوفه، وطلبة الامتحان علشان يختار منهم صاحب الورقة
+exports.getPaperKey = async (req, res) => {
+  try {
+    const exam = await paperExam(req);
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    return res.json({
+      exam: { id: exam.id, title: exam.title, totalDegree: exam.totalDegree },
+      questions: exam.questions.map(readQuestion).map(q => ({
+        id: q.id, number: q.row.questionIndex, type: q.type, text: q.text, degree: q.degree,
+        answer: q.type === 'MCQ' && q.details?.options?.[q.key] ? `(${q.key}) ${q.details.options[q.key]}` : q.modelAnswer
+      })),
+      students: await paperStudents(exam)
+    });
+  } catch (err) {
+    console.error('Paper key error:', err);
+    return res.status(500).json({ error: 'المرجع مااتفتحش. جرّب تاني.' });
+  }
+};
+
+// ورقة طالب واحد على المرجع. مابتتسجلش هنا: المدرس يراجعها الأول
+exports.gradeKeyedPaper = async (req, res) => {
+  try {
+    const deadline = Date.now() + PAPER_MS;
+    const images = Array.isArray(req.body.images) ? req.body.images.filter(Boolean) : [];
+    if (images.length === 0) return res.status(400).json({ error: 'صوّر ورقة الطالب أو ارفعها الأول' });
+    if (images.length > MAX_PAPER_PAGES) return res.status(400).json({ error: `الورقة لحد ${MAX_PAPER_PAGES} صفحات في المرة.` });
+    const exam = await paperExam(req);
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+
+    const pages = await Promise.all(images.map(image => preparePage(Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'))));
+    const sheet = await gradeOwnSheet(pages, req.user.id);
+    if (sheet) {
+      if (sheet.bubbleSheet.examId !== exam.id) return res.status(422).json({ error: `دي ورقة امتحان «${sheet.title}»، مش الامتحان ده.` });
+      const { paperLimit } = req.subscription;
+      if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
+        return res.status(403).json({ error: `خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, paperLimitReached: true });
+      }
+      await logScanReading({ teacherId: req.user.id, examId: exam.id, questionCount: exam.questions.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
+      return res.json({ paper: { studentName: '', match: null, items: sheet.items, weakRead: false } });
+    }
+
+    if (!isAIConfigured()) return res.status(503).json({ error: 'قراءة خط الإيد مش متفعّلة على الموقع. صحّح الورقة بنفسك.' });
+    const [usageId] = await reserveEssays(req.user.id, 1);
+    if (!usageId) return sendEssayLimit(res, req.user.id);
+    const questions = exam.questions.map(readQuestion);
+    const [paper] = await trackEssays([usageId], async () => {
+      // توزيع درجات المقالي بيتعمل مرة واحدة للامتحان ويتحفظ، علشان كل الورق بنفس الميزان
+      const rubrics = questions.some(q => q.type === 'ESSAY')
+        ? await examRubrics(exam.id, { subject: exam.title, deadline: Date.now() + 40 * 1000 }).catch(err => {
+          console.error('Rubrics not ready:', err.message);
+          return new Map();
+        }) : new Map();
+      const graded = await gradeWithKey(pages, questions, { rubrics, deadline });
+      return [{ ...graded, graded: graded.items.length > 0 }]; // false: بترجع لرصيده
+    });
+    if (!paper.graded) return res.status(422).json({ error: 'أغلب أسئلة الامتحان ده مش ظاهرة في الصورة. اتأكد إنها ورقة نفس الامتحان، وإن كل صفحاتها متصوّرة.' });
+
+    const bonus = await bonusQuestions(exam.questions);
+    const items = paper.items.map((item, i) => ({
+      id: i + 1, number: String(exam.questions[i].questionIndex), section: 1, sectionTitle: '', ...item,
+      ...(bonus.has(item.questionId) ? { awarded: item.degree, needsReview: false, reviewReason: null } : {})
+    }));
+    const match = paper.studentName ? pickByName(await paperStudents(exam), paper.studentName) : null;
+    return res.json({ paper: { studentName: paper.studentName, match, items, weakRead: paper.weakRead } });
+  } catch (err) {
+    if (sendFileError(res, err)) return undefined;
+    if (err instanceof SheetError) {
+      const [status, error] = VISION_ERRORS[err.code] || VISION_ERRORS.SHEET_UNREADABLE;
+      return res.status(status).json({ error: error.replace('الورقة لم تُسجل، ', '').replace(' الورقة لم تُسجل.', '') });
+    }
+    console.error('Keyed paper error:', err.message);
+    return sendGradingUnavailable(res);
+  }
+};
+
+// تسجيل ورقة راجعها المدرس: { studentName, parentPhone, replace, answers: [{ questionId, answer, awarded, needsReview, reviewReason, note }] }
+exports.saveKeyedPaper = async (req, res) => {
+  try {
+    const { answers, replace = false } = req.body;
+    const name = String(req.body.studentName || '').trim().slice(0, 120);
+    const phone = String(req.body.parentPhone || '').trim().slice(0, 30);
+    if (!name) return res.status(400).json({ error: 'اكتب اسم الطالب الأول' });
+    const exam = await paperExam(req);
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    const byId = new Map((Array.isArray(answers) ? answers : []).map(a => [a?.questionId, a]));
+    // سؤال اتضاف أو اتغيّر بعد التصحيح: ناقص هنا، وتسجيله صفر يظلم الطالب
+    if (byId.size !== exam.questions.length || exam.questions.some(q => !Number.isFinite(byId.get(q.id)?.awarded))) {
+      return res.status(400).json({ error: 'الورقة ناقصها درجات أسئلة. صحّحها تاني وسجّلها.' });
+    }
+
+    const saved = await findSavedPapers(exam.id, name, phone);
+    if (saved.length > 0 && !replace) {
+      return res.status(409).json({ duplicate: true, error: `${saved[0].studentName} ليه نتيجة متسجلة في الامتحان ده (${saved[0].score} من ${exam.totalDegree}).` });
+    }
+    const rows = exam.questions.map(q => {
+      const given = byId.get(q.id);
+      const degreeEarned = Math.min(q.degree, Math.max(0, Math.round(given.awarded * 100) / 100));
+      const needsReview = Boolean(given.needsReview);
+      return {
+        questionId: q.id, answerGiven: String(given.answer || '').slice(0, 8000) || 'فارغ', degreeEarned,
+        isCorrect: readQuestion(q).type === 'ESSAY' ? degreeEarned >= q.degree * 0.5 : degreeEarned >= q.degree,
+        needsReview, reviewReason: needsReview ? String(given.reviewReason || REVIEW.UNSURE).slice(0, 300) : null,
+        aiFeedback: String(given.note || '').slice(0, 1000) || null
+      };
+    });
+    const attempt = await savePaper(exam, { name, phone, score: sumDegrees(rows), answers: rows, saved });
+    return res.status(201).json({ attempt: { id: attempt.id, studentName: name, score: attempt.score, totalDegree: exam.totalDegree } });
+  } catch (err) {
+    console.error('Save keyed paper error:', err);
+    return res.status(500).json({ error: 'الدرجة مااتسجلتش. جرّب تاني.' });
   }
 };
 
