@@ -1,8 +1,10 @@
+const crypto = require('crypto');
 const prisma = require('../prisma');
 const bcrypt = require('bcryptjs');
 const { extractStudentsFromPaperImage } = require('../services/aiTutorService');
 const { AI_KIND, trackAI } = require('../utils/aiUsage');
-const { getStudentLimit } = require('../utils/subscription');
+const { getStudentLimit, samePerson } = require('../utils/subscription');
+const { tooManySignups, ipOf } = require('../utils/loginGuard');
 const { normalizePhone } = require('../utils/phone');
 const { passwordProblem, temporaryPassword, hashTemporary, defaultHashes } = require('../utils/passwords');
 const { readStudentSheet } = require('../utils/studentSheet');
@@ -22,6 +24,31 @@ async function onlyNew(groupId, students) {
     return true;
   });
 }
+
+/** الطلاب المقبولين عند المعلم، لمقارنة طلبات الانضمام بيهم */
+const acceptedStudents = (teacherId) => prisma.student.findMany({
+  where: { status: 'APPROVED', group: { teacherId } },
+  select: { id: true, name: true, phone: true, studentPhone: true, parentPhone: true, groupId: true, group: { select: { name: true } } }
+});
+const phonesOf = (s) => [s.phone, s.studentPhone, s.parentPhone].map(readPhone).filter(Boolean);
+
+/**
+ * طلب انضمام رقمه متسجل لطالب تاني: لو اتقبل هيشوف مصاريفه، ولو الاسم زيه هيشوف نتايجه كمان.
+ * الطلب جاي من رابط مفتوح، فالمعلم هو اللي يقول هما نفس الطالب أو إخوات. { listed, related: [{ name, groupName, sameGroup, same }] }
+ */
+function compareRequest(request, accepted) {
+  const phones = phonesOf(request);
+  const others = accepted.filter(s => s.id !== request.id);
+  return {
+    listed: others.some(s => s.groupId === request.groupId && studentKey(s) === studentKey(request)),
+    related: others
+      .filter(s => phonesOf(s).some(p => phones.includes(p)))
+      .map(s => ({ name: s.name, groupName: s.group.name, sameGroup: s.groupId === request.groupId, same: samePerson(s.name, request.name) }))
+  };
+}
+
+const requestIdOf = (groupId, student) => crypto.createHash('sha256').update(`${groupId}|${studentKey(student)}`).digest('hex')
+  .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
 
 const ALL_ADDED = 'الطلاب دول متضافين في المجموعة من قبل كده.';
 const skippedNote = (skipped) => (skipped > 0 ? ` و${skipped} كانوا متضافين من قبل.` : '');
@@ -101,14 +128,10 @@ exports.studentSelfRegister = async (req, res) => {
     // تنظيف أرقام الهواتف
     const { parentPhone: cleanParentPhone, studentPhone: cleanStudentPhone } = details;
 
-    // التحقق من عدم وجود تسجيل مسبق بنفس الاسم ورقم ولي الأمر في نفس المجموعة
-    const existing = await prisma.student.findFirst({
-      where: {
-        groupId,
-        name: name.trim(),
-        parentPhone: cleanParentPhone
-      }
-    });
+    // تسجيل مسبق بنفس الاسم (مهما اختلف الإملاء) ورقم ولي الأمر في نفس المجموعة
+    const findListed = async () => (await prisma.student.findMany({ where: { groupId, parentPhone: cleanParentPhone }, orderBy: { status: 'asc' } }))
+      .find(s => studentKey(s) === studentKey(details));
+    const existing = await findListed();
 
     if (existing) {
       if (existing.status === 'APPROVED') {
@@ -123,10 +146,18 @@ exports.studentSelfRegister = async (req, res) => {
       });
     }
 
+    // الرابط مفتوح من غير حساب. مجموعة كاملة ممكن تسجّل من نت السنتر في نفس الوقت، فالحد أكبر من أي مجموعة
+    const HOUR = 60 * 60 * 1000;
+    if (await prisma.student.count({ where: { groupId, status: 'PENDING' } }) >= 200
+      || await tooManySignups(req, 'join', [{ key: `${groupId}|${ipOf(req)}`, max: 100, ms: HOUR }, { key: `${groupId}|${cleanParentPhone}`, max: 5, ms: 24 * HOUR }])) {
+      return res.status(429).json({ error: 'طلبات الانضمام كتير دلوقتي. جرّب بعد ساعة، أو كلّم مدرسك يضيفك بنفسه.' });
+    }
+
     const passHash = await bcrypt.hash(chosenPassword, 10);
 
-    const newStudent = await prisma.student.create({
+    const create = (id) => prisma.student.create({
       data: {
+        id,
         name: name.trim(),
         parentPhone: cleanParentPhone,
         studentPhone: cleanStudentPhone,
@@ -135,6 +166,11 @@ exports.studentSelfRegister = async (req, res) => {
         groupId,
         status: 'PENDING'
       }
+    });
+    // نفس الطالب في نفس المجموعة بياخد نفس الـ id، فضغطتين ورا بعض مايعملوش طلبين
+    const newStudent = await create(requestIdOf(groupId, details)).catch(async (err) => {
+      if (err.code !== 'P2002') throw err;
+      return await findListed() || create(); // الـ id مع طالب المعلم غيّر اسمه بعد ما سجّل
     });
 
     return res.status(201).json({
@@ -372,44 +408,43 @@ exports.getPendingStudents = async (req, res) => {
   }
 };
 
-// موافقة المدرس على انضمام طالب بضغطة واحدة
+// موافقة المدرس على طلب انضمام. confirmed: المدرس شاف مين تاني على نفس الرقم وأكّد
 exports.approveStudent = async (req, res) => {
   try {
     const { groupId, studentId } = req.params;
 
-    const group = await prisma.group.findFirst({
-      where: { id: groupId, teacherId: req.user.id }
-    });
-
-    if (!group) {
-      return res.status(403).json({ error: 'غير مصرح' });
+    // الطالب لازم يكون في مجموعة المعلم نفسه، وإلا يُحسب على سعة حساب آخر
+    const request = await prisma.student.findFirst({ where: { id: studentId, groupId, group: { teacherId: req.user.id } } });
+    if (!request) {
+      return res.status(404).json({ error: 'الطالب غير موجود في هذه المجموعة' });
+    }
+    if (request.status === 'APPROVED') {
+      return res.json({ message: `${request.name} مقبول خلاص`, student: safeStudent(request) });
     }
 
-    // فحص رصيد سعة الطلاب المشحونة للمعلم
-    const teacher = await prisma.teacher.findUnique({
-      where: { id: req.user.id },
-      include: {
-        groups: {
-          include: {
-            students: { where: { status: 'APPROVED' } }
-          }
-        }
-      }
-    });
+    const accepted = await acceptedStudents(req.user.id);
+    const { listed, related } = compareRequest(request, accepted);
+    if (listed) {
+      return res.status(409).json({
+        alreadyIn: true,
+        error: `${request.name} متضاف في المجموعة دي من قبل بنفس الاسم والرقم. ارفض الطلب، ولو نسي كلمة المرور اعمله واحدة جديدة.`
+      });
+    }
 
-    const activeApprovedCount = teacher.groups.reduce((acc, g) => acc + (g.students?.length || 0), 0);
+    const teacher = await prisma.teacher.findUnique({ where: { id: req.user.id } });
     const studentLimit = await getStudentLimit(teacher);
-
-    if (activeApprovedCount >= studentLimit) {
+    if (accepted.length >= studentLimit) {
       return res.status(403).json({
         error: `وصلت لآخر سعة باقتك (${studentLimit} طالب). رقّي الباقة من صفحة «الاشتراك» علشان تعتمد الطالب.`
       });
     }
 
-    // الطالب لازم يكون في مجموعة المعلم نفسه، وإلا يُحسب على سعة حساب آخر
-    const pending = await prisma.student.findFirst({ where: { id: studentId, groupId } });
-    if (!pending) {
-      return res.status(404).json({ error: 'الطالب غير موجود في هذه المجموعة' });
+    if (related.length > 0 && req.body?.confirmed !== true) {
+      return res.status(409).json({
+        needsConfirmation: true,
+        related,
+        error: `رقم ${request.name} متسجل عندك لـ ${related.map(r => r.name).join(' و')}. اتأكد مين اللي بعت الطلب قبل ما تقبله.`
+      });
     }
 
     const student = await prisma.student.update({
@@ -417,65 +452,52 @@ exports.approveStudent = async (req, res) => {
       data: { status: 'APPROVED' }
     });
 
-    return res.json({ message: `تمت الموافقة على الطالب "${student.name}" بنجاح!`, student: safeStudent(student) });
+    return res.json({ message: `${student.name} اتقبل`, student: safeStudent(student) });
   } catch (err) {
     console.error('Approve student error:', err);
     return res.status(500).json({ error: 'فشل قبول الطالب' });
   }
 };
 
-// موافقة المدرس على جميع الطلاب المعلقين دفعة واحدة
+// قبول كل الطلبات مرة واحدة، ماعدا اللي رقمه متسجل لطالب تاني: ده المدرس يراجعه لوحده
 exports.approveAllPendingStudents = async (req, res) => {
   try {
     const { groupId } = req.params;
-
     const group = await prisma.group.findFirst({
       where: { id: groupId, teacherId: req.user.id }
     });
-
     if (!group) {
       return res.status(403).json({ error: 'غير مصرح' });
     }
 
-    const pendingStudents = await prisma.student.findMany({
-      where: { groupId, status: 'PENDING' }
-    });
-
-    if (pendingStudents.length === 0) {
-      return res.json({ message: 'لا توجد طلبات معلقة للاعتماد حالياً', count: 0 });
+    const requests = await prisma.student.findMany({ where: { groupId, status: 'PENDING' }, orderBy: { createdAt: 'asc' } });
+    if (requests.length === 0) {
+      return res.json({ message: 'مفيش طلبات انضمام دلوقتي', count: 0 });
     }
 
-    // فحص الرصيد المتبقي
-    const teacher = await prisma.teacher.findUnique({
-      where: { id: req.user.id },
-      include: {
-        groups: {
-          include: {
-            students: { where: { status: 'APPROVED' } }
-          }
-        }
-      }
-    });
+    const accepted = await acceptedStudents(req.user.id);
+    const seen = [...accepted];
+    const ready = [];
+    for (const request of requests) {
+      const { listed, related } = compareRequest(request, seen);
+      if (listed || related.length > 0) continue;
+      ready.push(request.id);
+      seen.push({ ...request, group }); // طلبين على نفس الرقم: التاني يتراجع لوحده
+    }
 
-    const activeApprovedCount = teacher.groups.reduce((acc, g) => acc + (g.students?.length || 0), 0);
+    const teacher = await prisma.teacher.findUnique({ where: { id: req.user.id } });
     const studentLimit = await getStudentLimit(teacher);
-    const availableSlots = Math.max(0, studentLimit - activeApprovedCount);
-
-    if (pendingStudents.length > availableSlots) {
+    const availableSlots = Math.max(0, studentLimit - accepted.length);
+    if (ready.length > availableSlots) {
       return res.status(403).json({
-        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلبات المعلقة (${pendingStudents.length} طالب). رقّي الباقة من صفحة «الاشتراك» علشان تعتمد الكل.`
+        error: `المتبقي في باقتك (${availableSlots} طالب) أقل من عدد الطلبات (${ready.length} طالب). رقّي الباقة من صفحة «الاشتراك».`
       });
     }
 
-    const updated = await prisma.student.updateMany({
-      where: { groupId, status: 'PENDING' },
-      data: { status: 'APPROVED' }
-    });
-
-    return res.json({
-      message: `تمت الموافقة على جميع الطلاب وعددهم (${updated.count}) بنجاح بضغطة زر!`,
-      count: updated.count
-    });
+    const { count } = await prisma.student.updateMany({ where: { id: { in: ready }, status: 'PENDING' }, data: { status: 'APPROVED' } });
+    const left = requests.length - ready.length;
+    const leftNote = left > 0 ? `لسه ${left} رقمهم متسجل لطالب تاني عندك، راجعهم واحد واحد.` : '';
+    return res.json({ message: [count > 0 && `اتقبلوا: ${count}.`, leftNote].filter(Boolean).join(' '), count, left });
   } catch (err) {
     console.error('Approve all students error:', err);
     return res.status(500).json({ error: 'فشل اعتماد جميع الطلبات' });

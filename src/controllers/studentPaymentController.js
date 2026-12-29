@@ -1,4 +1,5 @@
 const prisma = require('../prisma');
+const { feeOf } = require('../utils/studentFee');
 const { isTrusted } = require('../utils/studentIdentity');
 const { DAY_MS } = require('../utils/subscription');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
@@ -43,15 +44,15 @@ function stateOf(payments) {
   return { state: payment.status, payment };
 }
 
-const feeOf = (teacher) => teacher.pricePerStudent || 50;
+const NO_FEE = 'حدّد اشتراك الطالب في الشهر الأول، من صفحة «مصاريف الطلاب».';
 
-/** حالة كل شهر لطالب واحد من يوم ما سجّل، الأحدث الأول. payments بتاعته هو، مرتبة من الأحدث */
+/** حالة كل شهر لطالب واحد من يوم ما سجّل، الأحدث الأول. payments بتاعته هو، مرتبة من الأحدث. fee صفر: المعلم لسه ماحددش */
 exports.feeMonths = (teacher, student, payments) => ({
   fee: feeOf(teacher),
   current: currentMonth(),
   months: reviewMonths(teacher)
     // الشهر الجاي بيظهر لو اتدفع بس، علشان مايبانش متأخر قبل ميعاده
-    .filter(month => payments.some(p => p.month === month) || (month >= monthOf(student.createdAt) && month <= currentMonth()))
+    .filter(month => payments.some(p => p.month === month) || (feeOf(teacher) > 0 && month >= monthOf(student.createdAt) && month <= currentMonth()))
     .map(month => {
       const { state, payment } = stateOf(payments.filter(p => p.month === month));
       return { month, state, amount: payment?.amount ?? null, method: payment?.method || null, note: payment?.note || null };
@@ -140,6 +141,7 @@ exports.submitMyPayment = async (req, res) => {
     if (!payableMonths().includes(month)) throw badRequest('الشهر ده مش متاح للدفع. حدّث الصفحة وجرّب تاني.');
 
     const { teacher } = membership.group;
+    if (feeOf(teacher) === 0) throw badRequest('المعلم لسه ماحددش مبلغ الاشتراك', 409);
     if (!(method === 'INSTAPAY' ? teacher.instapayHandle : teacher.vodafoneCash)) {
       throw badRequest('المعلم مش بيستقبل تحويلات بالطريقة دي');
     }
@@ -233,7 +235,7 @@ exports.getStudentPayments = async (req, res) => {
         paid: count('PAID'),
         exempt: count('EXEMPT'),
         pending: count('PENDING'),
-        unpaid: count('DUE', 'REJECTED')
+        unpaid: feeOf(teacher) > 0 ? count('DUE', 'REJECTED') : 0
       }
     });
   } catch (err) {
@@ -287,6 +289,7 @@ exports.markStudentPayment = async (req, res) => {
       })
     ]);
     if (!teacher || !student) throw badRequest('الطالب غير موجود', 404);
+    if (method === 'CASH' && feeOf(teacher) === 0) throw badRequest(NO_FEE, 409);
     if (!reviewMonths(teacher).includes(month)) throw badRequest('الشهر ده مش متاح');
 
     await prisma.$transaction(async (tx) => {

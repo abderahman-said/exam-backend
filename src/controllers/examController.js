@@ -1,11 +1,10 @@
 const prisma = require('../prisma');
 const jwt = require('jsonwebtoken');
-const { JWT_SECRET } = require('../middlewares/auth');
+const { JWT_SECRET, isStale } = require('../middlewares/auth');
 const {
   GENERAL_CODE_NAME,
   isGeneralCode,
-  generateUniqueCode,
-  createGeneralCode,
+  generateUniqueCodes,
   ensureGeneralCode,
   generalCodeWhere
 } = require('../utils/accessCodes');
@@ -127,8 +126,26 @@ function filledOptions(options) {
   return filled.length >= 2 ? Object.fromEntries(filled) : options;
 }
 
+/**
+ * الصفحة بتبعت نفس الرقم لو المدرس ضغط «انشر» تاني بعد ما النت قطع، وده بيبقى رقم الامتحان نفسه،
+ * فالامتحان مايتعملش مرتين
+ */
+const readRequestId = (value) => (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined);
+const alreadyMade = (id, teacherId, include) => (id ? prisma.exam.findFirst({ where: { id, teacherId }, include }) : null);
+const isRepeated = (err) => err.code === 'P2002';
+
+const PUBLISHED_EXAM = { questions: true, accessCodes: { where: generalCodeWhere, take: 1 } };
+const sendPublished = (res, { accessCodes, ...exam }) => res.status(201).json({
+  message: 'تم إنشاء الامتحان ونشر المفتاح بنجاح',
+  exam: { ...exam, generalCode: accessCodes[0]?.code }
+});
+
 exports.createExam = async (req, res) => {
+  const requestId = readRequestId(req.body?.requestId);
   try {
+    const made = await alreadyMade(requestId, req.user.id, PUBLISHED_EXAM);
+    if (made) return sendPublished(res, made);
+
     const {
       title,
       type = 'ANSWER_SHEET',
@@ -224,9 +241,18 @@ exports.createExam = async (req, res) => {
 
     const totalDegree = questionsToCreate.reduce((sum, q) => sum + (q.degree || 1), 0);
 
-    // الامتحان وصوره مع بعض: يا يتحفظوا كلهم، يا مايتحفظش حاجة
+    // المجموعات المختارة، وكود لكل طالب فيها، وكود عام للمجموعة كلها
+    let groupIdsArray = [...new Set(await ownGroupIds(req.user.id, groupIds))];
+    if (groupIdsArray.length === 0) {
+      groupIdsArray = (await prisma.group.findMany({ where: { teacherId: req.user.id }, select: { id: true } })).map(g => g.id);
+    }
+    const students = await prisma.student.findMany({ where: { groupId: { in: groupIdsArray } }, select: { name: true } });
+    const [generalCode, ...codes] = await generateUniqueCodes(students.length + 1);
+
+    // الامتحان وصوره ومجموعاته وأكواده مع بعض: يا يتحفظوا كلهم، يا مايتحفظش حاجة
     const createExam = prisma.exam.create({
       data: {
+        id: requestId,
         title,
         type,
         pdfUrl,
@@ -238,54 +264,29 @@ exports.createExam = async (req, res) => {
         teacherId: req.user.id,
         questions: {
           create: questionsToCreate
+        },
+        groups: { create: groupIdsArray.map(groupId => ({ groupId })) },
+        accessCodes: {
+          createMany: {
+            data: [{ code: generalCode, studentName: GENERAL_CODE_NAME }, ...students.map((s, i) => ({ code: codes[i], studentName: s.name }))]
+          }
         }
       },
-      include: {
-        questions: true
-      }
+      include: PUBLISHED_EXAM
     });
     const exam = files.length > 0
       ? (await prisma.$transaction([prisma.uploadedFile.createMany({ data: files }), createExam]))[1]
       : await createExam;
 
-    // ربط المجموعات المختارة وتوليد أكواد للطلاب
-    let groupIdsArray = await ownGroupIds(req.user.id, groupIds);
-    if (groupIdsArray.length === 0) {
-      const allTeacherGroups = await prisma.group.findMany({ where: { teacherId: req.user.id } });
-      groupIdsArray = allTeacherGroups.map(g => g.id);
-    }
-    for (const gid of groupIdsArray) {
-      await prisma.examGroup.create({
-        data: { examId: exam.id, groupId: gid }
-      });
-
-      // جلب طلاب المجموعة لتوليد أكواد لهم
-      const students = await prisma.student.findMany({ where: { groupId: gid } });
-      for (const st of students) {
-        const uniqueCode = await generateUniqueCode();
-        await prisma.accessCode.create({
-          data: {
-            examId: exam.id,
-            code: uniqueCode,
-            studentName: st.name
-          }
-        });
-      }
-    }
-
-    // كود عام إضافي لمشاركة رابط مباشر للمجموعة
-    const { code: generalCode } = await createGeneralCode(exam.id);
-
-    return res.status(201).json({
-      message: 'تم إنشاء الامتحان ونشر المفتاح بنجاح',
-      exam: {
-        ...exam,
-        generalCode
-      }
-    });
+    return sendPublished(res, exam);
   } catch (err) {
     if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
     if (sendFileError(res, err)) return;
+    // الطلب الأول كان لسه بيتحفظ لما التاني وصل
+    if (isRepeated(err)) {
+      const made = await alreadyMade(requestId, req.user.id, PUBLISHED_EXAM).catch(() => null);
+      if (made) return sendPublished(res, made);
+    }
     console.error('Create exam error:', err);
     return res.status(500).json({ error: 'فشل إنشاء الامتحان، تأكد من صحة البيانات والملف' });
   }
@@ -608,10 +609,12 @@ exports.studentJoinExam = async (req, res) => {
         if (!studentRecord) {
           // نفس الطالب داخل بحسابه عند مدرس آخر: نبحث عن تسجيله عند مدرس هذا الامتحان
           const account = await prisma.student.findUnique({ where: { id: decoded.id } });
-          if (account) {
+          if (account && !isStale(decoded, account)) {
             const matches = await findByPhones([account.phone, account.studentPhone, account.parentPhone]);
             studentRecord = pickByName(matches, account.name) || (matches.length === 1 ? matches[0] : null);
           }
+        } else if (isStale(decoded, studentRecord)) {
+          studentRecord = null; // كلمة المرور اتغيّرت: بيدخل بالاسم والرقم زي أي حد من غير حساب
         }
       }
     }
@@ -780,6 +783,18 @@ exports.uploadAnswerImage = async (req, res) => {
   }
 };
 
+// المدرس ادّى درجة السؤال للكل. العلامة على الإجابات نفسها، واللي يسلّم بعدها بياخدها كمان
+const BONUS_NOTE = 'تم احتساب درجة السؤال كاملة لجميع الطلاب بقرار من المعلم لمعالجة شذوذ السؤال الإحصائي.';
+const fullDegree = (question) => ({ degreeEarned: question.degree, isCorrect: true, needsReview: false, reviewReason: null, teacherFeedback: BONUS_NOTE });
+async function bonusQuestions(questions) {
+  const given = await prisma.studentAnswer.findMany({
+    where: { questionId: { in: questions.map(q => q.id) }, teacherFeedback: BONUS_NOTE },
+    distinct: ['questionId'],
+    select: { questionId: true }
+  });
+  return new Set(given.map(a => a.questionId));
+}
+
 // تسليم الامتحان وتصحيحه تلقائياً فوراً
 exports.submitExam = async (req, res) => {
   try {
@@ -816,7 +831,10 @@ exports.submitExam = async (req, res) => {
     }
 
     const questions = new Map(attempt.exam.questions.map(q => [q.id, readQuestion(q)]));
-    const answerImages = await getAnswerImages(attempt.id, answers.map(a => a?.answerImageUrl));
+    const [answerImages, bonus] = await Promise.all([
+      getAnswerImages(attempt.id, answers.map(a => a?.answerImageUrl)),
+      bonusQuestions(attempt.exam.questions)
+    ]);
 
     const rows = new Map(); // إجابة واحدة لكل سؤال، حتى لو الطلب فيه السؤال مرتين
     const open = [];
@@ -827,7 +845,7 @@ exports.submitExam = async (req, res) => {
       const answerGiven = String(ans.answerGiven ?? '').trim();
       const image = answerImages.get(ans.answerImageUrl) || null;
       const id = crypto.randomUUID();
-      const direct = gradeDirectly(question, answerGiven, Boolean(image));
+      const direct = bonus.has(question.id) ? fullDegree(question) : gradeDirectly(question, answerGiven, Boolean(image));
       if (!direct) open.push({ id, attemptId: attempt.id, question, answerGiven, image });
       rows.set(question.id, {
         id,
@@ -1575,9 +1593,19 @@ exports.omrScanSubmit = async (req, res) => {
     let onPaper = 0;
     const answersToCreate = [];
     const answersBreakdown = [];
+    const bonus = await bonusQuestions(questions);
 
     questions.forEach((q, idx) => {
       // المقالي والأكمل إجابتهم مكتوبة على الورق، والماسح بيقرا الدواير بس: المدرس يحط درجتهم
+      if (readQuestion(q).type !== 'MCQ' && bonus.has(q.id)) {
+        score += q.degree;
+        answersToCreate.push({ questionId: q.id, answerGiven: '', ...fullDegree(q) });
+        answersBreakdown.push({
+          questionIndex: idx + 1, originalIndex: q.questionIndex, studentAnswer: 'على الورقة', correctAnswer: q.correctAnswer,
+          isCorrect: true, degreeEarned: q.degree, degree: q.degree
+        });
+        return;
+      }
       if (readQuestion(q).type !== 'MCQ') {
         onPaper += 1;
         answersToCreate.push({ questionId: q.id, answerGiven: '', isCorrect: false, degreeEarned: 0, needsReview: true, reviewReason: REVIEW.ON_PAPER });
@@ -1585,9 +1613,10 @@ exports.omrScanSubmit = async (req, res) => {
         return;
       }
       const studentAns = String(answers[idx] || '').trim();
+      const isBonus = bonus.has(q.id);
       const normStudent = normalizeArabicText(studentAns);
       const normCorrect = normalizeArabicText(q.correctAnswer);
-      const isCorrect = Boolean(normStudent && normCorrect && (normStudent === normCorrect));
+      const isCorrect = isBonus || Boolean(normStudent && normCorrect && (normStudent === normCorrect));
       const earned = isCorrect ? q.degree : 0;
       score += earned;
 
@@ -1595,7 +1624,8 @@ exports.omrScanSubmit = async (req, res) => {
         questionId: q.id,
         answerGiven: studentAns || 'فارغ',
         isCorrect,
-        degreeEarned: earned
+        degreeEarned: earned,
+        ...(isBonus ? { teacherFeedback: BONUS_NOTE } : {})
       });
 
       answersBreakdown.push({
@@ -1918,12 +1948,7 @@ exports.distributeQuestionFullDegree = async (req, res) => {
         questionId,
         attempt: { examId: id }
       },
-      data: {
-        degreeEarned: question.degree,
-        isCorrect: true,
-        needsReview: false,
-        teacherFeedback: 'تم احتساب درجة السؤال كاملة لجميع الطلاب بقرار من المعلم لمعالجة شذوذ السؤال الإحصائي.'
-      }
+      data: fullDegree(question)
     });
 
     // تحديث المجموع الكلي لكافة محاولات الامتحان
@@ -1949,8 +1974,27 @@ exports.distributeQuestionFullDegree = async (req, res) => {
 // ==========================================================
 // تكرار الامتحان (Duplicate / Clone Exam) وإسناده لمجموعات بمواعيد مختلفة
 // ==========================================================
+const COPIED_EXAM = {
+  groups: { include: { group: true } },
+  accessCodes: true,
+  _count: { select: { questions: true, attempts: { where: { isCompleted: true } } } }
+};
+const sendCopied = (res, exam) => {
+  const code = exam.accessCodes[0]?.code;
+  return res.status(201).json({
+    success: true,
+    message: `تم تكرار الامتحان بنجاح بعنوان "${exam.title}" وتوليد كود دخول جديد: ${code}`,
+    exam,
+    code
+  });
+};
+
 exports.duplicateExam = async (req, res) => {
+  const requestId = readRequestId(req.body?.requestId);
   try {
+    const made = await alreadyMade(requestId, req.user.id, COPIED_EXAM);
+    if (made) return sendCopied(res, made);
+
     const { id } = req.params;
     const { title, groupIds, startsAt, endsAt, durationMins } = req.body;
 
@@ -1992,6 +2036,7 @@ exports.duplicateExam = async (req, res) => {
     // إنشاء الامتحان المنسوخ
     const duplicatedExam = await prisma.exam.create({
       data: {
+        id: requestId,
         teacherId: req.user.id,
         title: newTitle,
         type: sourceExam.type,
@@ -2019,21 +2064,16 @@ exports.duplicateExam = async (req, res) => {
           }))
         }
       },
-      include: {
-        groups: { include: { group: true } },
-        accessCodes: true,
-        _count: { select: { questions: true, attempts: { where: { isCompleted: true } } } }
-      }
+      include: COPIED_EXAM
     });
 
-    return res.status(201).json({
-      success: true,
-      message: `تم تكرار الامتحان بنجاح بعنوان "${duplicatedExam.title}" وتوليد كود دخول جديد: ${newCode}`,
-      exam: duplicatedExam,
-      code: newCode
-    });
+    return sendCopied(res, duplicatedExam);
   } catch (err) {
     if (err instanceof ScheduleError) return res.status(400).json({ error: err.message });
+    if (isRepeated(err)) {
+      const made = await alreadyMade(requestId, req.user.id, COPIED_EXAM).catch(() => null);
+      if (made) return sendCopied(res, made);
+    }
     console.error('Duplicate exam error:', err);
     return res.status(500).json({ error: 'فشل تكرار الامتحان. جرّب تاني.' });
   }

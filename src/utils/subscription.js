@@ -231,6 +231,14 @@ function firstNamesDiffer(a, b) {
   return Boolean(x && y && x !== y);
 }
 
+/** ممكن يكونوا نفس الشخص: كلمات الاسمين زي بعض لحد آخر الأقصر. «احمد علي» و«احمد علي حسن» آه، و«احمد محمود» لأ */
+function samePerson(a, b) {
+  const words = (name) => normalizeName(name).replace(/(^| )(عبد|ابو|ام) /g, '$1$2').split(' ').filter(Boolean);
+  const [x, y] = [words(a), words(b)];
+  const shared = Math.min(x.length, y.length);
+  return shared > 0 && x.slice(0, shared).every((word, i) => word === y[i]);
+}
+
 // نفس الاسم مع اختلاف الإملاء، أو أحدهما أقصر (ثنائي مقابل ثلاثي)
 function namesMatch(a, b) {
   const x = normalizeName(a);
@@ -276,5 +284,7 @@ module.exports = {
   startOfMonth,
   addMonths,
   pickByName,
+  normalizeName,
+  samePerson,
   firstNamesDiffer
 };
