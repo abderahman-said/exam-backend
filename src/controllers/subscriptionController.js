@@ -1,6 +1,7 @@
 const prisma = require('../prisma');
 const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, isOnTrial, canStartTrial, startTrial, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription } = require('../utils/subscription');
 const { getPlatformConfig } = require('../utils/platformConfig');
+const { MIN_FEE, MAX_FEE, feeOf } = require('../utils/studentFee');
 const { getEssayQuota } = require('../utils/essayQuota');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
 
@@ -94,7 +95,7 @@ exports.getTeacherSubscription = async (req, res) => {
         activeStudentsCount,
         studentLimit,
         availableStudentQuota,
-        studentSubscriptionFee: teacher.pricePerStudent || 50.0, // اللي الطالب بيدفعه للمعلم
+        studentSubscriptionFee: feeOf(teacher), // اللي الطالب بيدفعه للمعلم. صفر: لسه ماحددش
         paymentOptions,
         invoices: payments.map(p => ({ ...p, hasReceipt: receipts.get(p.id).hasReceipt })),
         // حسابات المعلم الخاصة لاستلام مصاريفه من الطلاب
@@ -205,11 +206,13 @@ exports.updateTeacherCollection = async (req, res) => {
   try {
     const { vodafoneCash, instapayHandle, paymentInstructions } = req.body;
 
+    // null معناها إنه ماحفظش حاجة قبل كده (studentFee)، فالحساب اللي اتمسح بيبقى ''
+    const saved = await prisma.teacher.findUnique({ where: { id: req.user.id }, select: { vodafoneCash: true, instapayHandle: true } });
     const teacher = await prisma.teacher.update({
       where: { id: req.user.id },
       data: {
-        vodafoneCash: vodafoneCash ? vodafoneCash.trim() : null,
-        instapayHandle: instapayHandle ? instapayHandle.trim() : null,
+        vodafoneCash: vodafoneCash ? vodafoneCash.trim() : saved.vodafoneCash && '',
+        instapayHandle: instapayHandle ? instapayHandle.trim() : saved.instapayHandle && '',
         paymentInstructions: paymentInstructions ? paymentInstructions.trim() : null
       }
     });
@@ -228,18 +231,19 @@ exports.updateTeacherCollection = async (req, res) => {
   }
 };
 
-// تحديث سعر اشتراك الطالب المحدد من قِبل المعلم (بحد أقصى 200 جنيه شهرياً)
+// اشتراك الطالب في الشهر، المعلم هو اللي بيحدده
 exports.updateTeacherPricing = async (req, res) => {
   try {
     const { pricePerStudent } = req.body;
     const fee = parseFloat(pricePerStudent);
-    if (!fee || fee < 10 || fee > 200) {
-      return res.status(400).json({ error: 'يرجى إدخال اشتراك شهري للطالب بين 10 و 200 جنيه كحد أقصى' });
+    if (!(fee >= MIN_FEE && fee <= MAX_FEE)) {
+      return res.status(400).json({ error: `اكتب مبلغ من ${MIN_FEE} لـ ${MAX_FEE} جنيه` });
     }
 
+    const saved = await prisma.teacher.findUnique({ where: { id: req.user.id }, select: { vodafoneCash: true } });
     const teacher = await prisma.teacher.update({
       where: { id: req.user.id },
-      data: { pricePerStudent: fee }
+      data: { pricePerStudent: fee, vodafoneCash: saved.vodafoneCash ?? '' } // '' بتعلّم إنه اختار السعر بنفسه
     });
 
     return res.json({

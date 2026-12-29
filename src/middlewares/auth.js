@@ -7,10 +7,26 @@ const { JWT_SECRET } = require('../utils/jwtSecret');
 // بصمة كلمة المرور جوه توكن الأدمن: تغييرها بيقفل كل الجلسات القديمة
 const passwordStamp = (passwordHash) => crypto.createHash('sha256').update(String(passwordHash)).digest('hex').slice(0, 16);
 
+// توكن من قبل البصمة مابيترفضش: كان هيخرّج كل الناس مرة واحدة، وهو بينتهي لوحده في 30 يوم
+const isStale = (claims, account) => Boolean(claims.stamp) && claims.stamp !== passwordStamp(account.passwordHash);
+
 // mustChange: داخل بكلمة مرور افتراضية، فمايشوفش حاجة قبل ما يغيّرها
-const requireAuth = (req, res, next) => authenticate(req, res, () => {
+const requireAuth = (req, res, next) => authenticate(req, res, async () => {
   if (req.user.mustChange) {
     return res.status(403).json({ error: 'غيّر كلمة المرور الأول علشان تكمّل.', passwordChangeRequired: true });
+  }
+  // الأدمن بيتفحص في requireAdmin
+  const model = { TEACHER: 'teacher', STUDENT: 'student' }[req.user.role];
+  if (model) {
+    try {
+      const account = await prisma[model].findUnique({ where: { id: req.user.id }, select: { passwordHash: true } });
+      if (!account) {
+        return res.status(401).json({ error: model === 'student' ? 'حسابك اتشال من المجموعة. كلّم مدرسك.' : 'الحساب ده مابقاش موجود.' });
+      }
+      if (isStale(req.user, account)) return res.status(401).json({ error: 'كلمة المرور اتغيّرت. ادخل بالكلمة الجديدة.' });
+    } catch (err) {
+      return next(err);
+    }
   }
   next();
 });
@@ -127,6 +143,7 @@ function requireStudent(req, res, next) {
 module.exports = {
   authenticate,
   passwordStamp,
+  isStale,
   requireAuth,
   requireAdmin,
   requireTeacher,

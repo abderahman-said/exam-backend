@@ -6,6 +6,7 @@ const prisma = require('../prisma');
 const { isMissingTable } = require('./platformConfig');
 
 const KIND = 'LOGIN';
+const SIGNUP = 'SIGNUP';
 const WINDOW_MS = 15 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // السنتر كله ممكن يكون على نفس النت، فحد الشبكة أكبر بكتير من حد الحساب
@@ -33,7 +34,7 @@ async function guardLogin(req, role, account) {
     const mine = { id: { in: rows.map(r => r.id) } };
     // المحاولة الممنوعة مابتتحسبش، وإلا الحساب يفضل مقفول طول ما حد بيجرّب
     if (blocked) await prisma.aiUsage.deleteMany({ where: mine });
-    if (crypto.randomInt(20) === 0) await prisma.aiUsage.deleteMany({ where: { kind: KIND, createdAt: { lt: new Date(Date.now() - DAY_MS) } } });
+    if (crypto.randomInt(20) === 0) await prisma.aiUsage.deleteMany({ where: { kind: { in: [KIND, SIGNUP] }, createdAt: { lt: new Date(Date.now() - DAY_MS) } } });
     return {
       blocked,
       succeed: () => prisma.aiUsage.deleteMany({ where: { kind: KIND, OR: [mine, { model: keys.pair }] } }).catch(() => {})
@@ -46,4 +47,30 @@ async function guardLogin(req, role, account) {
 
 const sendTooMany = (res) => res.status(429).json({ error: 'محاولات دخول كتير غلط. استنى ربع ساعة وجرّب تاني، أو اطلب كلمة مرور جديدة.', tooManyAttempts: true });
 
-module.exports = { guardLogin, sendTooMany };
+/**
+ * حد للتسجيل من غير حساب. limits: [{ key, max, ms }]، ومن غير key بيتحسب على الشبكة لوحدها.
+ * بيرجّع true لو الطلب ده عدّى الحد. الممنوع مابيتحسبش، فالحد بيفتح لوحده
+ */
+async function tooManySignups(req, name, limits) {
+  try {
+    // سطر واحد لكل مفتاح، حتى لو عليه حد في الساعة وحد في اليوم
+    const models = limits.map(({ key }) => `${name}:${hash(key || `ip:${ipOf(req)}`)}`);
+    const rows = [...new Set(models)].map(model => ({ id: crypto.randomUUID(), kind: SIGNUP, model }));
+    await prisma.aiUsage.createMany({ data: rows });
+    // دوره بين اللي جُم قبله، مش العدد كله: طلبات كتير في نفس اللحظة مايتمنعوش كلهم
+    const earlier = await Promise.all(limits.map(({ ms, max }, i) => prisma.aiUsage.findMany({
+      where: { kind: SIGNUP, model: models[i], createdAt: { gte: new Date(Date.now() - ms) } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: max,
+      select: { id: true }
+    })));
+    const blocked = earlier.some((list, i) => !list.some(row => rows.some(mine => mine.id === row.id)));
+    if (blocked) await prisma.aiUsage.deleteMany({ where: { id: { in: rows.map(r => r.id) } } });
+    return blocked;
+  } catch (err) {
+    if (!isMissingTable(err)) console.error('Signup guard failed:', err.message);
+    return false;
+  }
+}
+
+module.exports = { guardLogin, sendTooMany, tooManySignups, ipOf };

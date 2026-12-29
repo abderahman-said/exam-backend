@@ -31,6 +31,18 @@ async function generateUniqueCode(length = 6) {
   return generateShortCode(length + 2);
 }
 
+/** أكواد كتير مرة واحدة، من غير طلب لقاعدة البيانات على كل كود */
+async function generateUniqueCodes(count) {
+  const codes = new Set();
+  while (codes.size < count) {
+    const batch = new Set();
+    while (batch.size < count - codes.size) batch.add(generateShortCode());
+    const taken = new Set((await prisma.accessCode.findMany({ where: { code: { in: [...batch] } }, select: { code: true } })).map(c => c.code));
+    batch.forEach(code => { if (!taken.has(code)) codes.add(code); });
+  }
+  return [...codes];
+}
+
 async function createGeneralCode(examId) {
   const code = await generateUniqueCode(6);
   return prisma.accessCode.create({
@@ -53,6 +65,7 @@ module.exports = {
   generalCodeWhere,
   generateShortCode,
   generateUniqueCode,
+  generateUniqueCodes,
   createGeneralCode,
   ensureGeneralCode
 };

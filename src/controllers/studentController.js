@@ -25,6 +25,7 @@ function cleanPhone(phone) {
 const { getPlatformConfig } = require('../utils/platformConfig');
 const { AI_KIND, trackAI, remainingStudentAI } = require('../utils/aiUsage');
 const { isOnFreePlan } = require('../utils/subscription');
+const { feeOf } = require('../utils/studentFee');
 
 // الخدمة ماردتش: الطالب يعرف كده بوضوح، ومايوصلوش كلام جاهز على إنه شرح لسؤاله
 const TUTOR_DOWN = 'مستر كَنترول مش قادر يرد دلوقتي. جرّب تاني بعد شوية، أو اسأل مدرسك.';
@@ -328,7 +329,7 @@ exports.getStudentDashboard = async (req, res) => {
           vodafoneCash: t.vodafoneCash || null,
           instapayHandle: t.instapayHandle || null,
           paymentInstructions: t.paymentInstructions || null,
-          pricePerStudent: t.pricePerStudent || null
+          pricePerStudent: feeOf(t) || null
         });
       }
     });
@@ -535,7 +536,7 @@ exports.submitAnswerAppeal = async (req, res) => {
     }
 
     const student = await prisma.student.findUnique({ where: { id: studentId }, include: { group: true } });
-    const own = student ? await findOwnAttempts(student, await findMemberships(student, { group: true }), { attemptId: answer.attemptId }) : [];
+    const own = student ? await findOwnAttempts(student, await findMemberships(student, { group: true }), { attemptId: answer.attemptId, include: { exam: { select: { teacherId: true } } } }) : [];
     if (own.length === 0) {
       return res.status(403).json({ error: 'غير مصرح بطلب تظلم لهذه الإجابة' });
     }

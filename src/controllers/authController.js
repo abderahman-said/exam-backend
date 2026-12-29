@@ -3,16 +3,16 @@ const jwt = require('jsonwebtoken');
 const prisma = require('../prisma');
 const { JWT_SECRET, passwordStamp } = require('../middlewares/auth');
 const { isWeak, passwordProblem, hashPassword } = require('../utils/passwords');
-const { guardLogin, sendTooMany } = require('../utils/loginGuard');
+const { guardLogin, sendTooMany, tooManySignups } = require('../utils/loginGuard');
 const { getPhoneVariants, findMemberships } = require('../utils/studentIdentity');
 const { normalizePhone } = require('../utils/phone');
 const { getPlatformConfig } = require('../utils/platformConfig');
 const { newTrial, firstNamesDiffer } = require('../utils/subscription');
 
 const signToken = (claims, mustChange) => jwt.sign(mustChange ? { ...claims, mustChange: true } : claims, JWT_SECRET, { expiresIn: '30d' });
-const teacherClaims = (t) => ({ id: t.id, name: t.name, phone: t.phone, role: 'TEACHER' });
+const teacherClaims = (t) => ({ id: t.id, name: t.name, phone: t.phone, role: 'TEACHER', stamp: passwordStamp(t.passwordHash) });
 const adminClaims = (a) => ({ id: a.id, name: a.name, email: a.email, role: 'SUPER_ADMIN', stamp: passwordStamp(a.passwordHash) });
-const studentClaims = (st) => ({ id: st.id, name: st.name, role: 'STUDENT', groupId: st.groupId });
+const studentClaims = (st) => ({ id: st.id, name: st.name, role: 'STUDENT', groupId: st.groupId, stamp: passwordStamp(st.passwordHash) });
 
 // ==================== 1. المعلم والسنتر ====================
 exports.teacherRegister = async (req, res) => {
@@ -47,6 +47,11 @@ exports.teacherRegister = async (req, res) => {
       return res.status(400).json({ error: 'رقم الموبايل مسجل مسبقاً، يرجى تسجيل الدخول بدلاً من التسجيل' });
     }
 
+    // كل حساب جديد بياخد تجربة بالذكاء الاصطناعي. شركات الموبايل بتدّي نفس العنوان لناس كتير، فالحد مش صغير
+    if (await tooManySignups(req, 'teacher', [{ max: 10, ms: 60 * 60 * 1000 }, { max: 30, ms: 24 * 60 * 60 * 1000 }])) {
+      return res.status(429).json({ error: 'اتعمل حسابات كتير من نفس الشبكة. استنى ساعة وجرّب تاني، أو كلّمنا على واتساب.' });
+    }
+
     const passwordHash = await bcrypt.hash(password, 10);
     const teacher = await prisma.teacher.create({
       data: {
@@ -55,6 +60,7 @@ exports.teacherRegister = async (req, res) => {
         passwordHash,
         centerName: String(centerName).trim(),
         role: 'TEACHER',
+        pricePerStudent: 0, // لسه ماحددش اشتراك طلابه
         ...newTrial(await getPlatformConfig()) // بعد التجربة بيرجع للمجانية لحد ما يشترك
       }
     });
