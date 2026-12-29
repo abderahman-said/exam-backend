@@ -75,7 +75,18 @@ async function loadExamRubrics(examId, { subject, deadline }) {
   const essays = (await prisma.question.findMany({ where: { examId } })).map(readQuestion).filter(q => q.type === 'ESSAY');
   const hasRubric = (q) => isRubric(q.details?.rubric, q.degree);
   const rubrics = new Map(essays.filter(hasRubric).map(q => [q.id, q.details.rubric]));
-  const missing = essays.filter(q => !hasRubric(q));
+  let missing = essays.filter(q => !hasRubric(q));
+  if (missing.length > 0) {
+    // نفس السؤال في امتحان تاني للمدرس اتوزّعت درجاته قبل كده
+    const { sameQuestions, questionPrint } = require('./answerMemory');
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { teacherId: true } });
+    const same = exam ? await sameQuestions(exam.teacherId, missing) : new Map();
+    for (const q of missing) {
+      const saved = (same.get(questionPrint(q)) || []).map(other => other.details?.rubric).find(rubric => isRubric(rubric, q.degree));
+      if (saved) rubrics.set(q.id, await saveRubric(q, saved));
+    }
+    missing = missing.filter(q => !rubrics.has(q.id));
+  }
   await Promise.all(chunksOf(missing, RUBRICS_PER_CALL).map(async (chunk) => {
     const built = await buildRubrics(await Promise.all(chunk.map(async q => ({
       questionText: q.text, modelAnswer: q.modelAnswer, figure: await readImage(q.figureUrl), maxDegree: q.degree

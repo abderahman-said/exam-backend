@@ -17,6 +17,8 @@ const { recognizeBubbleSheetWithVision } = require('../services/aiTutorService')
 const { extractQuestions } = require('../services/questionExtractor');
 const { gradePaper, preparePage } = require('../services/paperGrader');
 const { gradeWithKey } = require('../services/keyedPaper');
+const { loadAnswerMemory, fillKnownAnswers } = require('../services/answerMemory');
+const { BONUS_NOTE } = require('../utils/bonus');
 const { gradeEssays, essayNote, gradeShortAnswers, checkAnswerKey, REVIEW } = require('../services/answerGrader');
 const {
   readQuestion, gradeDirectly, waitingForReview, gradeOpenAnswers, examRubrics, sumDegrees
@@ -786,8 +788,6 @@ exports.uploadAnswerImage = async (req, res) => {
   }
 };
 
-// المدرس ادّى درجة السؤال للكل. العلامة على الإجابات نفسها، واللي يسلّم بعدها بياخدها كمان
-const BONUS_NOTE = 'تم احتساب درجة السؤال كاملة لجميع الطلاب بقرار من المعلم لمعالجة شذوذ السؤال الإحصائي.';
 const fullDegree = (question) => ({ degreeEarned: question.degree, isCorrect: true, needsReview: false, reviewReason: null, teacherFeedback: BONUS_NOTE });
 async function bonusQuestions(questions) {
   const given = await prisma.studentAnswer.findMany({
@@ -913,18 +913,39 @@ async function reserveEssayEntries(entries, { exam, studentId }) {
   }
 }
 
-async function gradeAndSave(entries, { exam, studentId = null }) {
+// إجابة مكتوبة اتصحّحت بنفس النص قبل كده بتاخد نفس الدرجة، من غير Gemini ومن غير رصيد. بيرجّع الباقي
+async function gradeFromMemory(entries, exam, onGraded) {
+  const typed = entries.filter(e => !e.image && e.answerGiven);
+  if (typed.length === 0) return entries;
+  const recall = await loadAnswerMemory(exam.teacherId, typed.map(e => e.question));
+  const done = new Set();
+  await Promise.all(typed.map(async ({ id, question, answerGiven }) => {
+    const saved = recall(question, answerGiven);
+    if (!saved) return;
+    const degreeEarned = Math.round(saved.share * question.degree * 100) / 100;
+    await onGraded(id, {
+      degreeEarned, isCorrect: question.type === 'ESSAY' ? saved.share >= 0.5 : saved.share >= 1,
+      aiFeedback: saved.note || null, needsReview: false, reviewReason: null
+    });
+    done.add(id);
+  }));
+  return entries.filter(e => !done.has(e.id));
+}
+
+async function gradeAndSave(allEntries, { exam, studentId = null }) {
+  // لو المدرس صحّحها بنفسه في نفس الوقت، قراره هو اللي يمشي
+  const onGraded = (id, grade) => prisma.studentAnswer.updateMany({
+    where: { id, needsReview: true, reviewReason: { in: UNGRADED } },
+    data: grade
+  });
+  const entries = await gradeFromMemory(allEntries, exam, onGraded);
   await reserveEssayEntries(entries, { exam, studentId });
   await gradeOpenAnswers(entries, {
     examId: exam.id,
     subject: exam.title,
     deadline: Date.now() + SUBMIT_GRADING_MS,
     track: (fn) => trackAI({ kind: AI_KIND.GRADE, teacherId: exam.teacherId, studentId }, fn),
-    // لو المدرس صحّحها بنفسه في نفس الوقت، قراره هو اللي يمشي
-    onGraded: (id, grade) => prisma.studentAnswer.updateMany({
-      where: { id, needsReview: true, reviewReason: { in: UNGRADED } },
-      data: grade
-    })
+    onGraded
   }).catch(err => console.error('Grading stopped:', err));
 }
 
@@ -1760,15 +1781,14 @@ exports.aiGradeEssay = async (req, res) => {
   }
 };
 
-async function sendEssayLimit(res, teacherId) {
+async function essayLimitMessage(teacherId) {
   const { limit, isTrial } = await getEssayQuota(teacherId);
-  return res.status(403).json({
-    error: isTrial
-      ? `خلّصت تصحيح المقالي المتاح في التجربة (${limit}). صحّحها بنفسك، أو اختار باقة من صفحة «الاشتراك».`
-      : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`,
-    essayLimitReached: true
-  });
+  return isTrial
+    ? `خلّصت تصحيح المقالي المتاح في التجربة (${limit}). صحّحها بنفسك، أو اختار باقة من صفحة «الاشتراك».`
+    : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`;
 }
+
+const sendEssayLimit = async (res, teacherId) => res.status(403).json({ error: await essayLimitMessage(teacherId), essayLimitReached: true });
 
 /**
  * صفحات بابل شيت مطبوعة من امتحان للمعلم ده: نفس شكل نتيجة gradePaper. null: دي مش ورقة بابل شيت من عندنا.
@@ -1909,57 +1929,92 @@ exports.getPaperKey = async (req, res) => {
   }
 };
 
-// ورقة طالب واحد على المرجع. مابتتسجلش هنا: المدرس يراجعها الأول
-exports.gradeKeyedPaper = async (req, res) => {
+// ورق طالب أو كذا طالب على المرجع. مابيتسجلش هنا: المدرس يراجعه الأول.
+// { papers: [[صور طالب]] } بيرجع لكل ورقة نتيجتها أو { error }. و{ images } ورقة واحدة
+const MAX_PAPERS_TOGETHER = 4;
+const paperError = (error, status = 422) => ({ error, status });
+
+/** بابل شيت مطبوع من الموقع: من غير ذكاء اصطناعي. null: ورقة عادية */
+async function readPrintedSheet(pages, exam, req) {
+  let sheet;
   try {
-    const deadline = Date.now() + PAPER_MS;
-    const images = Array.isArray(req.body.images) ? req.body.images.filter(Boolean) : [];
-    if (images.length === 0) return res.status(400).json({ error: 'صوّر ورقة الطالب أو ارفعها الأول' });
-    if (images.length > MAX_PAPER_PAGES) return res.status(400).json({ error: `الورقة لحد ${MAX_PAPER_PAGES} صفحات في المرة.` });
-    const exam = await paperExam(req);
-    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    sheet = await gradeOwnSheet(pages, req.user.id);
+  } catch (err) {
+    if (err.status === 400) return paperError(err.message, 400);
+    if (!(err instanceof SheetError)) throw err;
+    const [status, error] = VISION_ERRORS[err.code] || VISION_ERRORS.SHEET_UNREADABLE;
+    return paperError(error.replace('الورقة لم تُسجل، ', '').replace(' الورقة لم تُسجل.', ''), status);
+  }
+  if (!sheet) return null;
+  if (sheet.bubbleSheet.examId !== exam.id) return paperError(`دي ورقة امتحان «${sheet.title}»، مش الامتحان ده.`);
+  const { paperLimit } = req.subscription;
+  if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
+    return paperError(`خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, 403);
+  }
+  await logScanReading({ teacherId: req.user.id, examId: exam.id, questionCount: exam.questions.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
+  return { studentName: '', match: null, items: sheet.items, weakRead: false };
+}
 
-    const pages = await Promise.all(images.map(image => preparePage(Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'))));
-    const sheet = await gradeOwnSheet(pages, req.user.id);
-    if (sheet) {
-      if (sheet.bubbleSheet.examId !== exam.id) return res.status(422).json({ error: `دي ورقة امتحان «${sheet.title}»، مش الامتحان ده.` });
-      const { paperLimit } = req.subscription;
-      if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
-        return res.status(403).json({ error: `خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, paperLimitReached: true });
-      }
-      await logScanReading({ teacherId: req.user.id, examId: exam.id, questionCount: exam.questions.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
-      return res.json({ paper: { studentName: '', match: null, items: sheet.items, weakRead: false } });
-    }
-
-    if (!isAIConfigured()) return res.status(503).json({ error: 'قراءة خط الإيد مش متفعّلة على الموقع. صحّح الورقة بنفسك.' });
-    const [usageId] = await reserveEssays(req.user.id, 1);
-    if (!usageId) return sendEssayLimit(res, req.user.id);
+async function gradeHandwritten(papers, exam, { teacherId, deadline }) {
+  const usageIds = await reserveEssays(teacherId, papers.length);
+  const covered = papers.slice(0, usageIds.length);
+  let graded = [];
+  if (covered.length > 0) {
     const questions = exam.questions.map(readQuestion);
-    const [paper] = await trackEssays([usageId], async () => {
+    const [recall, bonus, students] = await Promise.all([loadAnswerMemory(teacherId, questions), bonusQuestions(exam.questions), paperStudents(exam)]);
+    const results = await trackEssays(usageIds, async () => {
       // توزيع درجات المقالي بيتعمل مرة واحدة للامتحان ويتحفظ، علشان كل الورق بنفس الميزان
       const rubrics = questions.some(q => q.type === 'ESSAY')
         ? await examRubrics(exam.id, { subject: exam.title, deadline: Date.now() + 40 * 1000 }).catch(err => {
           console.error('Rubrics not ready:', err.message);
           return new Map();
         }) : new Map();
-      const graded = await gradeWithKey(pages, questions, { rubrics, deadline });
-      return [{ ...graded, graded: graded.items.length > 0 }]; // false: بترجع لرصيده
+      const read = await gradeWithKey(covered, questions, { rubrics, recall, deadline });
+      return read.map(paper => ({ ...paper, graded: Boolean(paper?.items.length) })); // false: بترجع لرصيده
     });
-    if (!paper.graded) return res.status(422).json({ error: 'أغلب أسئلة الامتحان ده مش ظاهرة في الصورة. اتأكد إنها ورقة نفس الامتحان، وإن كل صفحاتها متصوّرة.' });
+    graded = results.map((paper) => {
+      if (!paper.items) return paperError('الورقة دي ماتقرتش. جرّب تاني.', 503);
+      if (!paper.graded) return paperError('أغلب أسئلة الامتحان ده مش ظاهرة في الصورة. اتأكد إنها ورقة نفس الامتحان، وإن كل صفحاتها متصوّرة.');
+      return {
+        studentName: paper.studentName, match: paper.studentName ? pickByName(students, paper.studentName) : null, weakRead: paper.weakRead,
+        items: paper.items.map((item, i) => ({
+          id: i + 1, number: String(exam.questions[i].questionIndex), section: 1, sectionTitle: '', ...item,
+          ...(bonus.has(item.questionId) ? { awarded: item.degree, needsReview: false, reviewReason: null } : {})
+        }))
+      };
+    });
+  }
+  if (covered.length === papers.length) return graded;
+  const limit = paperError(await essayLimitMessage(teacherId), 403);
+  return papers.map((_, i) => graded[i] || limit);
+}
 
-    const bonus = await bonusQuestions(exam.questions);
-    const items = paper.items.map((item, i) => ({
-      id: i + 1, number: String(exam.questions[i].questionIndex), section: 1, sectionTitle: '', ...item,
-      ...(bonus.has(item.questionId) ? { awarded: item.degree, needsReview: false, reviewReason: null } : {})
-    }));
-    const match = paper.studentName ? pickByName(await paperStudents(exam), paper.studentName) : null;
-    return res.json({ paper: { studentName: paper.studentName, match, items, weakRead: paper.weakRead } });
+exports.gradeKeyedPaper = async (req, res) => {
+  try {
+    const deadline = Date.now() + PAPER_MS;
+    const together = Array.isArray(req.body.papers);
+    const papers = (together ? req.body.papers : [req.body.images]).map(images => (Array.isArray(images) ? images.filter(Boolean) : []));
+    if (papers.length === 0 || papers.some(images => images.length === 0)) return res.status(400).json({ error: 'صوّر ورقة الطالب أو ارفعها الأول' });
+    if (papers.length > MAX_PAPERS_TOGETHER) return res.status(400).json({ error: `لحد ${MAX_PAPERS_TOGETHER} ورقات في الطلب.` });
+    if (papers.some(images => images.length > MAX_PAPER_PAGES)) return res.status(400).json({ error: `الورقة لحد ${MAX_PAPER_PAGES} صفحات في المرة.` });
+    const exam = await paperExam(req);
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+
+    const pages = await Promise.all(papers.map(images => Promise.all(images.map(image => preparePage(Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'))))));
+    const results = [];
+    for (const paper of pages) results.push(await readPrintedSheet(paper, exam, req)); // بالترتيب، علشان حد الورق المجاني يتحسب صح
+    const written = pages.map((_, i) => i).filter(i => !results[i]);
+    if (written.length > 0) {
+      const graded = !isAIConfigured()
+        ? written.map(() => paperError('قراءة خط الإيد مش متفعّلة على الموقع. صحّح الورقة بنفسك.', 503))
+        : await gradeHandwritten(written.map(i => pages[i]), exam, { teacherId: req.user.id, deadline });
+      written.forEach((i, k) => { results[i] = graded[k]; });
+    }
+    if (together) return res.json({ papers: results });
+    const [paper] = results;
+    return paper.error ? res.status(paper.status).json({ error: paper.error }) : res.json({ paper });
   } catch (err) {
     if (sendFileError(res, err)) return undefined;
-    if (err instanceof SheetError) {
-      const [status, error] = VISION_ERRORS[err.code] || VISION_ERRORS.SHEET_UNREADABLE;
-      return res.status(status).json({ error: error.replace('الورقة لم تُسجل، ', '').replace(' الورقة لم تُسجل.', '') });
-    }
     console.error('Keyed paper error:', err.message);
     return sendGradingUnavailable(res);
   }
@@ -2062,6 +2117,11 @@ exports.aiExtractQuestions = async (req, res) => {
     if (!image?.length) return res.status(400).json({ error: 'صوّر ورقة الامتحان أو ارفعها الأول' });
 
     const data = await trackAI({ kind: AI_KIND.EXTRACT, teacherId: req.user.id }, () => extractQuestions(image, { deadline: Date.now() + EXTRACT_MS }));
+    // الأسئلة اللي عند المدرس قبل كده بتاخد إجابته المعتمدة
+    data.questions = await fillKnownAnswers(req.user.id, data.questions).catch(err => {
+      console.error('Known answers not loaded:', err.message);
+      return data.questions;
+    });
     return res.json({ success: true, data });
   } catch (err) {
     console.error('AI Extract Questions Error:', err.message);
