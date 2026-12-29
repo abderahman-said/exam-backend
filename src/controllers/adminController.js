@@ -262,7 +262,7 @@ exports.getPilotMetrics = async (req, res) => {
         scanCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.OMR)),
         essays: essayRows.reduce((n, r) => n + r._count._all, 0),
         essayCostEGP: cost(essayRows),
-        chatCostEGP: cost(usageRows.filter(r => r.kind === AI_KIND.CHAT || r.kind === AI_KIND.EXPLAIN)),
+        chatCostEGP: cost(usageRows.filter(r => [AI_KIND.CHAT, AI_KIND.EXPLAIN, AI_KIND.ASSIST].includes(r.kind))),
         students,
         aiCostPerStudentEGP: students > 0 ? aiCost / students : null
       };

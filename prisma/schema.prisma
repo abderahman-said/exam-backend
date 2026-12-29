@@ -292,7 +292,7 @@ model PlatformConfig {
 // استهلاك الـ AI: سطر لكل عملية (مسح ورقة، رد شات، شرح سؤال...). يفضل بعد حذف المعلم لحساب التكلفة
 model AiUsage {
   id           String   @id @default(uuid())
-  kind         String   // "OMR", "CHAT", "EXPLAIN", "GRADE", "EXTRACT"
+  kind         String   // "OMR", "CHAT", "EXPLAIN", "GRADE", "EXTRACT", "ASSIST"
   teacherId    String?
   studentId    String?
   model        String?

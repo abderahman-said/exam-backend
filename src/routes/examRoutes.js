@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const examController = require('../controllers/examController');
+const { askExamAssistant } = require('../controllers/assistantController');
 const { requireAuth, requireTeacher, requireActiveTeacher, requirePaidPlan } = require('../middlewares/auth');
 const { requireScanCapacity } = require('../middlewares/scanLimit');
 const { uploadImage } = require('../middlewares/upload');
@@ -32,6 +33,7 @@ router.post('/:id/papers', requireActiveTeacher, requireScanCapacity, examContro
 router.post('/:id/grade-pending', requireActiveTeacher, examController.gradePendingAnswers);
 router.post('/:id/attempts/:attemptId/reopen', requireAuth, examController.reopenAttempt);
 router.post('/:id/approve-suggested', requireAuth, examController.approveSuggestedGrades);
+router.post('/:id/assistant', requireActiveTeacher, askExamAssistant);
 router.post('/:id/duplicate', requireActiveTeacher, examController.duplicateExam);
 router.patch('/:id/questions/:questionId', requireAuth, examController.updateQuestion);
 router.post('/:id/questions/:questionId/bonus-full-degree', requireActiveTeacher, examController.distributeQuestionFullDegree);
