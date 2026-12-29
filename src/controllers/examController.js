@@ -1772,6 +1772,63 @@ async function sendEssayLimit(res, teacherId) {
   });
 }
 
+/**
+ * صفحات بابل شيت مطبوعة من امتحان للمعلم ده: نفس شكل نتيجة gradePaper. null: دي مش ورقة بابل شيت من عندنا.
+ * الدرجة للعرض بس. التسجيل في الامتحان من صفحته
+ */
+async function gradeOwnSheet(pages, teacherId) {
+  const exams = await prisma.exam.findMany({
+    where: { teacherId }, orderBy: { createdAt: 'desc' },
+    select: { id: true, title: true, _count: { select: { questions: true } } }
+  });
+  let exam = null;
+  const reads = [];
+  for (const [i, page] of pages.entries()) {
+    try {
+      reads.push(await readSheet(page, ({ page: number, tag }) => {
+        const found = exams.find(e => examTag(e.id) === tag && sheetPages(e._count.questions)[number - 1]);
+        if (!found || (exam && exam.id !== found.id)) throw new SheetError('SHEET_WRONG_EXAM', 'sheet belongs to another exam');
+        exam = found;
+        const { from, to } = sheetPages(found._count.questions)[number - 1];
+        return to - from + 1;
+      }));
+    } catch (err) {
+      if (err.code === 'SHEET_NOT_FOUND' && i === 0) return null;
+      throw err;
+    }
+  }
+
+  const pagesCount = sheetPages(exam._count.questions).length;
+  const model = reads[0].model;
+  if (reads.length !== pagesCount || new Set(reads.map(r => r.page)).size !== pagesCount || reads.some(r => r.model !== model)) {
+    throw Object.assign(new Error(`ورقة «${exam.title}» عدد صفحاتها ${pagesCount}. صوّر كل صفحة مرة واحدة، وكلهم من نفس النموذج.`), { status: 400 });
+  }
+  reads.sort((a, b) => a.page - b.page);
+  const answers = reads.flatMap(r => r.answers);
+  const doubts = new Set(reads.flatMap(r => r.doubts.map(q => (r.page - 1) * SHEET_PAGE_SIZE + q)));
+
+  const rows = await prisma.question.findMany({ where: { examId: exam.id }, orderBy: { questionIndex: 'asc' } });
+  const bonus = await bonusQuestions(rows);
+  const items = questionsForModel(rows, model).map((row, i) => {
+    const question = readQuestion(row);
+    const isChoice = question.type === 'MCQ';
+    const given = isChoice ? answers[i] : '';
+    const named = (letter) => (question.details?.options?.[letter] ? `(${letter}) ${question.details.options[letter]}` : letter);
+    const right = bonus.has(row.id) || (isChoice && Boolean(given) && normalizeArabicText(given) === normalizeArabicText(question.key));
+    const reviewReason = bonus.has(row.id) ? null : !isChoice ? REVIEW.ON_PAPER : doubts.has(i + 1) ? 'تظليل خفيف أو أكتر من دايرة' : null;
+    return {
+      id: i + 1, section: 1, sectionTitle: '', number: String(i + 1), type: question.type, text: question.text,
+      studentAnswer: given && named(given), correctAnswer: isChoice ? named(question.key) : question.modelAnswer, note: '',
+      degree: row.degree, awarded: right ? row.degree : 0, needsReview: Boolean(reviewReason), reviewReason
+    };
+  });
+  const sum = (field) => Math.round(items.reduce((total, item) => total + item[field], 0) * 100) / 100;
+  return {
+    title: exam.title, studentName: '', items, score: sum('awarded'), maxDegree: sum('degree'), readOnce: false,
+    bubbleSheet: { examId: exam.id, model: MODEL_LABELS[model] }
+  };
+}
+
 // ورقة امتحان كاملة من صورتها. الورقة بتتحسب إجابة واحدة من رصيد المقالي، مهما كان عدد أسئلتها
 const PAPER_MS = 150 * 1000;
 const MAX_PAPER_PAGES = 4;
@@ -1785,9 +1842,15 @@ exports.aiGradePaper = async (req, res) => {
     if (images.length === 0) return res.status(400).json({ error: 'صوّر ورقة الطالب أو ارفعها الأول' });
     if (images.length > MAX_PAPER_PAGES) return res.status(400).json({ error: `الورقة لحد ${MAX_PAPER_PAGES} صفحات في المرة.` });
     const pages = await Promise.all(images.map(image => preparePage(Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'))));
+    // ورقة بابل شيت مطبوعة من امتحان على الموقع بتتصحّح بمفتاحه، من غير ذكاء اصطناعي
+    const sheet = await gradeOwnSheet(pages, req.user.id);
 
     const [usageId] = await reserveEssays(req.user.id, 1);
     if (!usageId) return sendEssayLimit(res, req.user.id);
+    if (sheet) {
+      await prisma.aiUsage.updateMany({ where: { id: usageId }, data: { model: 'sheet-reader' } });
+      return res.json({ success: true, paper: sheet });
+    }
     const [paper] = await trackEssays([usageId], async () => {
       const graded = await gradePaper(pages, {
         teacherKey: String(req.body.modelAnswer || '').slice(0, 8000),
@@ -1803,6 +1866,10 @@ exports.aiGradePaper = async (req, res) => {
     return res.json({ success: true, paper: data });
   } catch (err) {
     if (sendFileError(res, err)) return undefined;
+    if (err instanceof SheetError) {
+      const [status, error] = VISION_ERRORS[err.code] || VISION_ERRORS.SHEET_UNREADABLE;
+      return res.status(status).json({ error: error.replace('الورقة لم تُسجل، ', '').replace(' الورقة لم تُسجل.', '') });
+    }
     console.error('AI Paper Grading Error:', err.message);
     return sendGradingUnavailable(res);
   }
