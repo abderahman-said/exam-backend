@@ -23,11 +23,13 @@ router.patch('/attempts/:attemptId/answers/:answerId', requireAuth, examControll
 router.get('/', requireAuth, examController.getTeacherExams);
 router.post('/', requireActiveTeacher, uploadImage.array('paperPages'), examController.createExam);
 router.delete('/:id', requireTeacher, examController.deleteExam);
+router.get('/paper-accuracy', requireTeacher, examController.getPaperAccuracy);
 router.get('/:id', requireAuth, examController.getExamDetails);
 router.patch('/:id/schedule', requireAuth, examController.updateExamSchedule);
 router.get('/:id/export-excel', requireAuth, examController.exportToExcel);
 router.post('/:id/omr-scan', requireActiveTeacher, requireScanCapacity, uploadImage.single('sheetImage'), examController.omrScanSubmit);
 router.get('/:id/paper-key', requireTeacher, examController.getPaperKey);
+router.patch('/:id/grading-rule', requireTeacher, examController.setGradingRule);
 router.post('/:id/grade-paper', requireActiveTeacher, examController.gradeKeyedPaper);
 router.post('/:id/papers', requireActiveTeacher, requireScanCapacity, examController.saveKeyedPaper);
 router.post('/:id/grade-pending', requireActiveTeacher, examController.gradePendingAnswers);

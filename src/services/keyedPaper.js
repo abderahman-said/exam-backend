@@ -2,7 +2,7 @@
 // الذكاء الاصطناعي بيقرا إجابات الطلبة ومابيحلّش الامتحان. كذا ورقة في طلب واحد، وطلب تاني للي فيه حاجة مش واضحة
 const { askGemini, textPart, imagePart } = require('./gemini');
 const { plainMath } = require('./questionExtractor');
-const { gradeShortDirectly } = require('./answerGrader');
+const { gradeShortDirectly, SCALE_RULES } = require('./answerGrader');
 const { MODELS, REVIEW, isLite, collectLooks, agree, roundTo } = require('./paperGrader');
 const { isNoAnswer, normalize } = require('../utils/answerMatch');
 
@@ -23,9 +23,12 @@ questions في DATA هي أسئلة الامتحان. رد على كل id مرة
 - found: السؤال ده موجود في الصور. دوّر عليه بنصه مش برقمه: ترتيب الأسئلة والاختيارات ممكن يختلف من ورقة لورقة. لو السؤال من غير نص، دوّر عليه برقمه. لو مش موجود، found = false.
 - إجابة الطالب هي العلامة اللي على الاختيار، والكلام المكتوب بخط إيده في مكان الحل. المشطوب مايتحسبش. الإجابة المطبوعة في الورقة مش إجابة الطالب.
 - انقل اللي مكتوب فعلاً، حتى لو غلط. ماتصلّحش إجابة الطالب ومتقربهاش من النموذج.
+- mark: في MCQ، بص على الورقة الأول: نوع العلامة اللي الطالب عملها بإيده على اختيارات السؤال ده. NONE لو الاختيارات مطبوعة زي ما هي ومفيش أي علامة، وساعتها chosen فاضية. ماتحلّش السؤال بدل الطالب. في غير MCQ اكتب NONE.
 - chosen: في MCQ، رقم الاختيار اللي الطالب علّم عليه حسب ترتيب options في DATA (1 لأول اختيار)، مش ترتيبه في الورقة. لو options فاضية، رقم الحرف: أ=1، ب=2، ج=3، د=4. فاضية لو ساب السؤال، ولو علّم على اتنين اكتب الاتنين.
 - studentAnswer: في FILL_BLANK وESSAY كلام الطالب بالحرف بأخطائه، وفاضي لو ساب السؤال. في FILL_BLANK اكتب اللي بخط إيد الطالب في الفراغ بس، من غير كلام السؤال المطبوع. لو فيه كذا فراغ، افصل بينهم بـ « | ». لو السؤال توصيل، امشي مع الخط من أوله لآخره واكتب الكلمة اللي وصل لها. لو الإجابة رسمة، وصف قصير للي اترسم فعلاً.
 - isDrawing: true لو إجابة الطالب رسمة أو تظليل أو اسم جزء على رسمة.
+- points: في ESSAY اللي ليه rubric، عنصر لكل عنصر في rubric بنفس id: status FULL كامل وصح، PARTIAL جزء منه صح، NONE مش موجود أو غلط، وawarded درجته. نفس المعلومة بكلامين مختلفين ماتاخدش درجة عنصرين. في باقي الأسئلة points فاضية.
+${SCALE_RULES}
 - share: في FILL_BLANK وESSAY نصيب إجابة الطالب من الدرجة، من 0 لـ 1، حسب modelAnswer وrubric لو موجود. قارن بالمعنى مش بالألفاظ، وأي طريقة حل تانية صح تاخد الدرجة. خد بالك من النفي والعلاقة المعكوسة والإشارة والوحدة، وراجع الحساب خطوة خطوة. ماتخصمش على الإملاء إلا لو السؤال عن اللغة. في MCQ اكتب 0.
 - note: لو الإجابة ناقصة أو غلط، جملة قصيرة للطالب بالعامية المصرية عن الغلط.
 - unclear: true لو الإجابة مش مقروءة أو مش واضح الطالب معلّم على إيه.
@@ -34,7 +37,16 @@ studentName: اسم الطالب المكتوب في خانة الاسم، وف�
 
 const text = { type: 'string' };
 const ANSWER = {
-  id: { type: 'integer' }, found: { type: 'boolean' }, chosen: { type: 'array', items: { type: 'integer' } }, studentAnswer: text,
+  id: { type: 'integer' }, found: { type: 'boolean' },
+  mark: { type: 'string', enum: ['NONE', 'CIRCLE', 'TICK', 'CROSS', 'SHADED', 'WRITTEN_LETTER', 'OTHER'] }, chosen: { type: 'array', items: { type: 'integer' } }, studentAnswer: text,
+  points: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: { id: { type: 'integer' }, status: { type: 'string', enum: ['FULL', 'PARTIAL', 'NONE'] }, awarded: { type: 'number' } },
+      required: ['id', 'status', 'awarded']
+    }
+  },
   isDrawing: { type: 'boolean' }, share: { type: 'number' }, note: text, unclear: { type: 'boolean' },
   confidence: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] }
 };
@@ -62,8 +74,22 @@ const optionText = (question, letter) => {
   return option ? `(${letter}) ${option}` : letter;
 };
 
+/** نصيب المقالي من جمع عناصر التوزيع، مش رقم الموديل قدّره. null: مفيش توزيع، أو فيه عنصر ناقص في الرد */
+function shareOfPoints(rubric, points) {
+  const total = (rubric?.points || []).reduce((sum, p) => sum + p.marks, 0);
+  if (!(total > 0) || !Array.isArray(points)) return null;
+  let sum = 0;
+  for (const [i, point] of rubric.points.entries()) {
+    const found = points.filter(p => p?.id === i + 1);
+    if (found.length !== 1) return null;
+    const [{ status, awarded }] = found;
+    sum += status === 'FULL' ? point.marks : status === 'NONE' ? 0 : Math.min(point.marks, Math.max(0, Number(awarded) || 0));
+  }
+  return sum / total;
+}
+
 /** إجابة سؤال واحد من رد الموديل، بدرجتها من مفتاح المدرس */
-function gradeAnswer(question, raw) {
+function gradeAnswer(question, raw, rubric) {
   const isChoice = question.type === 'MCQ';
   const base = {
     type: question.type, answer: '', studentAnswer: '', share: 0, note: '', reviewReason: null,
@@ -78,14 +104,15 @@ function gradeAnswer(question, raw) {
     const share = chosen.length === 1 && chosen[0] === question.key ? 1 : 0;
     return {
       ...base, answer: chosen.join(' + '), studentAnswer: chosen.map(l => optionText(question, l)).join(' + '), share,
-      note: share ? '' : plainMath(raw.note), reviewReason: chosen.length > 1 ? REVIEW.MANY : doubt
+      note: share ? '' : plainMath(raw.note), reviewReason: chosen.length > 1 ? REVIEW.MANY : (raw.mark === 'NONE' && chosen.length === 1 ? REVIEW.UNCLEAR : doubt)
     };
   }
 
   const answer = plainMath(raw.studentAnswer);
   if (isNoAnswer(normalize(answer))) return { ...base, reviewReason: raw.isDrawing ? REVIEW.DRAWING : doubt };
-  let share = Math.min(1, Math.max(0, Number(raw.share) || 0));
+  let share = shareOfPoints(rubric, raw.points) ?? Math.min(1, Math.max(0, Number(raw.share) || 0));
   let reviewReason = raw.isDrawing ? REVIEW.DRAWING : doubt;
+  let certain = false; // المقارنة المباشرة بالمفتاح حسمتها، مش الموديل
   let soft = false; // شك بسيط في درجة المقالي: قراءة تانية بنفس الدرجة بتكفي
   if (question.type === 'FILL_BLANK' && !raw.isDrawing) {
     const direct = gradeShortDirectly({ questionText: question.text, correctAnswer: question.key, studentAnswer: answer });
@@ -93,9 +120,10 @@ function gradeAnswer(question, raw) {
     if (direct) {
       if (Math.abs(direct.share - share) > 0.1) reviewReason ||= REVIEW.UNSURE;
       share = direct.share;
+      certain = true;
     }
   } else if (raw.confidence === 'MEDIUM' && !reviewReason) [reviewReason, soft] = [REVIEW.UNSURE, true];
-  return { ...base, soft, answer, studentAnswer: answer, share, reviewReason, note: share < 1 ? plainMath(raw.note) : '' };
+  return { ...base, soft, certain, answer, studentAnswer: answer, share, reviewReason, note: share < 1 ? plainMath(raw.note) : '' };
 }
 
 /** قراءتين لنفس السؤال: لو اتفقوا الشك بيروح، ولو اختلفوا المدرس يقرر */
@@ -122,7 +150,8 @@ async function gradeWithKey(papers, questions, { rubrics = new Map(), recall = (
   const data = JSON.stringify({ questions: questions.map((q, i) => ({
     id: i + 1, type: q.type, question: q.text, options: optionsOf(q).map(l => String(q.details.options[l])),
     // في الاختياري المقارنة عندنا، فالموديل مابيشوفش الإجابة الصح علشان ماتأثرش على قرايته
-    ...(q.type === 'MCQ' ? {} : { modelAnswer: q.modelAnswer, rubric: rubrics.get(q.id)?.points })
+    ...(q.type === 'MCQ' ? {} : { modelAnswer: q.modelAnswer, ...(q.resultOnly ? { resultOnly: true } : {}),
+      rubric: rubrics.get(q.id)?.points.map((p, k) => ({ id: k + 1, ...p })) })
   })) });
 
   const answersById = (paper) => new Map(paper.answers.map(a => [a.id, a]));
@@ -132,11 +161,11 @@ async function gradeWithKey(papers, questions, { rubrics = new Map(), recall = (
     return found.length === 1 && isComplete(found[0]) ? found[0] : null;
   });
   const gradeItem = (q, raw) => {
-    const item = gradeAnswer(q, raw);
+    const item = gradeAnswer(q, raw, rubrics.get(q.id));
     // درجة محفوظة لنفس الكلام: الشك في الدرجة بيروح، والشك في قراية الخط بيفضل
     const saved = item.reviewReason === REVIEW.DRAWING ? null : recall(q, item.answer);
     if (!saved) return item;
-    return { ...item, share: saved.share, note: saved.share < 1 ? saved.note : '', soft: false, reviewReason: raw.unclear || raw.confidence === 'LOW' ? item.reviewReason : null };
+    return { ...item, certain: true, share: saved.share, note: saved.share < 1 ? saved.note : '', soft: false, reviewReason: raw.unclear || raw.confidence === 'LOW' ? item.reviewReason : null };
   };
 
   /** قراءة واحدة لمجموعة ورق: { model, results } بترتيب group، وnull للورقة اللي ردها ناقص */
@@ -145,7 +174,7 @@ async function gradeWithKey(papers, questions, { rubrics = new Map(), recall = (
       ...group.flatMap((pages, i) => pages.flatMap((page, k) => [
         textPart(`ورقة ${i + 1}، صفحة ${k + 1}:`), imagePart({ data: page, mimeType: 'image/jpeg' })
       ])),
-      textPart(`DATA:\n${data}\nعدد الورق: ${group.length}. انقل إجابات كل طالب على كل الأسئلة دي.`)
+      textPart(`DATA:\n${data}\nعدد الورق: ${group.length}. انقل إجابات كل طالب على كل الأسئلة دي.${questions.some(q => q.type === 'MCQ') ? '\nالطلبة بيسيبوا أسئلة اختياري من غير علامة. في كل سؤال MCQ دوّر على العلامة بخط الإيد في سطر اختياراته هو، ولو كل الاختيارات مطبوعة بس: mark = NONE وchosen فاضية.' : ''}`)
     ];
     const asked = new Map();
     return (model) => {
@@ -188,11 +217,14 @@ async function gradeWithKey(papers, questions, { rubrics = new Map(), recall = (
     if (!one) return null;
     if (isOther(one)) return { studentName: '', items: [], weakRead: false };
     const two = seconds.get(index);
-    const items = two ? one.items.map((item, i) => combine(item, two.items[i])) : one.items;
+    // الموديل الخفيف لوحده بيغلط وهو واثق: بيزوّد في المقالي، وبيعلّم على اختياري الطالب سابه. فالمدرس بيتنبّه على السؤال نفسه
+    const alone = (item) => (isLite(one.model) && item.answer && !item.certain
+      ? { ...item, reviewReason: item.reviewReason || REVIEW.LIGHT } : item);
+    const items = two ? one.items.map((item, i) => combine(item, two.items[i])) : one.items.map(alone);
     return {
       studentName: [one, two].map(l => l?.studentName).find(value => /\p{L}/u.test(value || '')) || '',
       weakRead: isLite(one.model) && (!two || isLite(two.model)),
-      items: items.map(({ share, soft: _soft, ...item }, i) => {
+      items: items.map(({ share, soft: _soft, certain: _certain, ...item }, i) => {
         const { id, degree, text: questionText } = questions[i];
         const awarded = share === 0 || share === 1 ? share * degree : Math.min(degree, roundTo(share * degree, 0.25));
         return { questionId: id, text: questionText, degree, awarded, needsReview: Boolean(item.reviewReason), ...item };
@@ -201,4 +233,4 @@ async function gradeWithKey(papers, questions, { rubrics = new Map(), recall = (
   });
 }
 
-module.exports = { gradeWithKey, gradeAnswer, combine };
+module.exports = { gradeWithKey, gradeAnswer, shareOfPoints, combine };

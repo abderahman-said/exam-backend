@@ -168,7 +168,7 @@ async function getStudentLimit(teacher) {
 async function countPapersThisMonth(teacherId) {
   try {
     return await prisma.scanReading.count({
-      where: { teacherId, outcome: { notIn: ['FAILED', 'ERROR'] }, createdAt: { gte: startOfMonth() } }
+      where: { teacherId, outcome: { notIn: ['FAILED', 'ERROR', 'PAPER'] }, createdAt: { gte: startOfMonth() } }
     });
   } catch (err) {
     if (!isMissingTable(err)) throw err;
