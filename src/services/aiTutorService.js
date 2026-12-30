@@ -306,115 +306,6 @@ async function callGeminiVisionAPI(apiKey, prompt, imageBase64, imageMimeType = 
   throw lastError || new Error('All Gemini Vision models failed');
 }
 
-/**
- * شات المعلم الخصوصي ومساعد المذاكرة الذكي (AI Study Buddy Chat)
- */
-async function chatWithAITutor({
-  message,
-  history = [],
-  contextQuestion = null
-}) {
-  const apiKey = process.env.GEMINI_API_KEY;
-
-  // فك محتوى السؤال إذا كان مخزناً بتنسيق JSON
-  let cleanQuestionText = contextQuestion?.questionText || '';
-  if (cleanQuestionText && typeof cleanQuestionText === 'string' && cleanQuestionText.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(cleanQuestionText);
-      cleanQuestionText = parsed.question || cleanQuestionText;
-      if (parsed.options) {
-        cleanQuestionText += ` [الخيارات: (أ) ${parsed.options['أ'] || ''} | (ب) ${parsed.options['ب'] || ''} | (ج) ${parsed.options['ج'] || ''} | (د) ${parsed.options['د'] || ''}]`;
-      }
-    } catch(e) {}
-  }
-
-  const systemPrompt = `أنت «مستر كَنترول الذكي» 👨‍🏫🤖، المعلم الخصوصي ومساعد المذاكرة الذكي للطالب في منصة «كَنترول (Kontrol)» التعليمية بمصر.
-
-أنت معلم عبقري شامل لكافة المواد الدراسية في المناهج المصرية (الفيزياء، الكيمياء، الأحياء، الرياضيات والجبر والهندسة والتفاضل، اللغة العربية والنحو والبلاغة، اللغة الإنجليزية، الجيولوجيا، التاريخ، الجغرافيا، الفلسفة والمنطق).
-
-قواعدك الأساسية:
-1. التعرف التلقائي على المادة: الطالب يسألك في أي مادة دون أن يحتاج لتحديدها؛ أنت تتعرف بذكاء وفوراً على المادة من صيغة سؤاله وتجيب كمعلم خبير أول في تلك المادة.
-2. وسم المادة: في بداية إجابتك، ضع وسم المادة المناسب بشكل جذاب (مثل: 🏷️ [الفيزياء ⚡] أو 🏷️ [الرياضيات 📐] أو 🏷️ [اللغة العربية - نحو 📖] أو 🏷️ [الكيمياء 🧪] أو 🏷️ [الأحياء 🧬]).
-${contextQuestion ? `\n📌 سياق السؤال الذي يسأل عنه الطالب من بنك أخطائه:\n- السؤال رقم: (${contextQuestion.questionIndex || ''}) من امتحان "${contextQuestion.examTitle || 'السابق'}"\n- نص السؤال: "${cleanQuestionText}"\n- إجابة الطالب السابقة (الخطأ): "${contextQuestion.studentAnswer || ''}"\n- الإجابة النموذجية الصحيحة: "${contextQuestion.correctAnswer || ''}"\n- مادة السؤال: "${contextQuestion.subject || 'المادة'}"\n- توضيح المعلم: "${contextQuestion.explanation || ''}"\nاشرح للطالب بأسلوب تربوي مبسط فكرة السؤال ولماذا كان اختياره السابق (${contextQuestion.studentAnswer}) غير دقيق، وما هي الخطوات المنطقية للوصول للإجابة الصحيحة (${contextQuestion.correctAnswer}).\n` : ''}
-
-أسلوبك وقواعدك التربوية:
-1. أنت معلم مصري تربوي محترف، ودود جداً، مشجع، ذكي، وصبور إلى أقصى حد.
-2. تشرح المفاهيم المعقدة بطريقة مبسطة مع ضرب أمثلة من الواقع والحياة اليومية المصرية لتثبيت الفهم.
-3. اكتب المعادلات والقوانين الرياضية والفيزيائية بوضوح (استخدم $ للرموز مثل $V = I \\times R$).
-4. رتب إجاباتك دائماً في نقاط وعناوين واضحة واستخدم الإيموجي المناسب لجعل المذاكرة ممتعة وغير مملة.
-5. في نهاية كل شرح، اسأل الطالب سؤالاً تفاعلياً قصيراً أو قدم له نصيحة امتحانية ذكية ("تريكة امتحان") للتأكد من استيعابه.
-6. إذا شكرك الطالب أو سلم عليك، رد عليه بحفاوة وتشجيع وأشعره أنه في بيئة آمنة للمذاكرة والسؤال عن أي شيء مهما كان بسيطاً.
-7. أنت لا تعرف اسم الطالب: لا تخترع له اسماً ولا تطلب منه اسمه أو رقمه أو أي بيانات شخصية.`;
-
-  // تجهيز سياق المحادثة التاريخية
-  const geminiContents = [];
-  if (Array.isArray(history)) {
-    history.forEach(item => {
-      const role = item.role === 'assistant' || item.role === 'model' ? 'model' : 'user';
-      if (item.content && item.content.trim()) {
-        geminiContents.push({
-          role,
-          parts: [{ text: item.content.trim() }]
-        });
-      }
-    });
-  }
-  geminiContents.push({
-    role: 'user',
-    parts: [{ text: message }]
-  });
-
-  const models = ['gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-3.8-flash'];
-  let lastProblem = 'GEMINI_API_KEY is missing';
-
-  if (apiKey) {
-    for (const model of models) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const payload = {
-          systemInstruction: {
-            parts: [{ text: systemPrompt }]
-          },
-          contents: geminiContents,
-          generationConfig: {
-            temperature: 0.65
-          }
-        };
-
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(REPLY_TIMEOUT_MS),
-          body: JSON.stringify(payload)
-        });
-
-        if (!res.ok) {
-          lastProblem = `${model} ${res.status}`;
-          console.warn(`Chat model ${lastProblem}: ${(await res.text()).slice(0, 300)}`);
-          continue;
-        }
-
-        const data = await res.json();
-        recordGemini(model, data);
-        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText && rawText.trim()) {
-          return {
-            reply: rawText.trim(),
-            provider: 'Google Gemini AI Tutor (مستر كَنترول الذكي)',
-            isLiveAI: true
-          };
-        }
-        lastProblem = `${model} empty reply`;
-      } catch (e) {
-        lastProblem = `${model} ${e.message}`;
-        console.warn(`Chat model ${model} failed:`, e.message);
-      }
-    }
-  }
-
-  throw tutorDown(lastProblem);
-}
-
 function visionError(code, message) {
   const err = new Error(message);
   err.code = code;
@@ -547,7 +438,6 @@ module.exports = {
   extractStudentsFromPaperImage,
   recognizeBubbleSheetWithVision,
   callGeminiVisionAPI,
-  chatWithAITutor,
   updateApiKeyConfig,
   getAIConfigStatus
 };

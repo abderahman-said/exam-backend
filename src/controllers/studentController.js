@@ -6,10 +6,11 @@ const { findMemberships, findOwnAttempts } = require('../utils/studentIdentity')
 const { reviewItem } = require('../utils/answerReview');
 const { 
   generateAIExplanation, 
-  chatWithAITutor, 
   updateApiKeyConfig, 
   getAIConfigStatus 
 } = require('../services/aiTutorService');
+const { askTutor } = require('../services/studentTutor');
+const { findSavedQuestion, replyFromSaved } = require('../services/studentMemory');
 
 function cleanPhone(phone) {
   if (!phone) return '';
@@ -41,7 +42,7 @@ async function checkStudentAI(studentId) {
   ]);
   const teacher = student?.group?.teacher;
   if (aiMonthlyLimit === 0 || (teacher && isOnFreePlan(teacher))) {
-    return { allowed: false, message: 'الشرح بالذكاء الاصطناعي مش متاح دلوقتي. اسأل مدرسك عن السؤال.' };
+    return { allowed: false, closed: true, message: 'الشرح بالذكاء الاصطناعي مش متاح دلوقتي. اسأل مدرسك عن السؤال.' };
   }
   const remaining = await remainingStudentAI(studentId, aiMonthlyLimit);
   if (remaining === 0) {
@@ -470,45 +471,88 @@ exports.saveAIConfig = async (req, res) => {
 // ==========================================================
 // محادثة تفاعلية مباشرة مع المعلم الذكي (مستر كَنترول)
 // ==========================================================
+const MAX_CHAT_MESSAGE = 2000;
+const CHAT_IMAGE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/;
+
+// صورة المسألة اللي الطالب بعتها. مابتتحفظش عندنا
+function readChatImage(value) {
+  if (!value) return null;
+  const [, mimeType, data] = CHAT_IMAGE.exec(String(value)) || [];
+  if (!data) throw Object.assign(new Error('الصورة مش مفهومة. صوّرها تاني وابعتها.'), { status: 400 });
+  return { mimeType, data: Buffer.from(data, 'base64') };
+}
+
+/**
+ * { message, image, history, contextQuestion, detailed, stream }
+ * stream: الرد بيوصل وهو بيتكتب، سطر JSON لكل حتة: {start} {text} {done, remainingQuota, saved} أو {error}.
+ * من غيره الرد كله JSON واحد، للصفحات المفتوحة من قبل التحديث.
+ * detailed: الطالب شاف الإجابة المحفوظة وعايز شرح أطول
+ */
 exports.aiChat = async (req, res) => {
+  const { message, image, history, contextQuestion, detailed, stream } = req.body || {};
+  const gone = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) gone.abort(); });
+
+  const send = (event) => {
+    if (gone.signal.aborted) return;
+    if (!res.headersSent) {
+      res.set({ 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
+    }
+    res.write(`${JSON.stringify(event)}\n`);
+  };
+  const finish = (reply, extra) => {
+    if (!stream) return res.json({ success: true, reply, ...extra });
+    send({ done: true, ...extra });
+    return res.end();
+  };
+
   try {
-    const quotaCheck = checkAndIncrementAIQuota(req.user?.id || req.ip, 35);
+    const picture = readChatImage(image);
+    const question = (typeof message === 'string' ? message.trim() : '') || (picture ? 'اشرحلي السؤال اللي في الصورة وحله.' : '');
+    if (!question) return res.status(400).json({ error: 'اكتب سؤالك الأول.' });
+    if (question.length > MAX_CHAT_MESSAGE) return res.status(400).json({ error: `السؤال طويل. اختصره لحد ${MAX_CHAT_MESSAGE} حرف، أو ابعت صورته.` });
+
+    const quotaCheck = checkAndIncrementAIQuota(req.user.id, 35);
     if (!quotaCheck.allowed) {
       return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
     }
-
-    const { message, history = [], contextQuestion } = req.body;
-    if (!message || !message.trim()) {
-      return res.status(400).json({ error: 'رسالة السؤال مطلوبة' });
-    }
-
     const access = await checkStudentAI(req.user.id);
-    if (!access.allowed) {
-      return res.status(429).json({ error: access.message, remaining: 0 });
+    if (access.closed) return res.status(429).json({ error: access.message, remaining: 0 });
+
+    // المحفوظ مساعدة بس: لو البحث فيه وقع، السؤال بيروح لـ Gemini عادي
+    const saved = picture || contextQuestion ? null : await findSavedQuestion(req.user.id, question).catch(err => {
+      console.error('Saved question lookup failed:', err.message);
+      return null;
+    });
+    const askedBefore = Array.isArray(history) && history.some(m => m?.role === 'user' && String(m.content || '').trim() === question);
+    const ready = detailed || askedBefore ? null : replyFromSaved(saved);
+    if (ready) {
+      if (stream) send({ text: ready });
+      return finish(ready, { saved: true, remainingQuota: access.allowed ? access.remaining : 0 });
     }
+    if (!access.allowed) return res.status(429).json({ error: access.message, remaining: 0 });
 
     // اسم الطالب مابيتبعتش: الشات بيروح لشركة بره المنصة
-    const result = await trackAI({ kind: AI_KIND.CHAT, teacherId: access.teacherId, studentId: req.user.id }, () => chatWithAITutor({
-      message: message.trim(),
-      history,
-      contextQuestion
+    const { text } = await trackAI({ kind: AI_KIND.CHAT, teacherId: access.teacherId, studentId: req.user.id }, () => askTutor({
+      message: question, image: picture, history, contextQuestion, signal: gone.signal,
+      saved: saved && { question: saved.question, options: saved.options, correctAnswer: saved.correctAnswer, teacherExplanation: saved.explanation, hasFigure: saved.hasFigure },
+      onStart: () => { if (stream && res.headersSent) send({ start: true }); },
+      onText: (piece) => { if (stream) send({ text: piece }); }
     }));
-
-    return res.json({
-      success: true,
-      reply: result.reply,
-      provider: result.provider,
-      isLiveAI: result.isLiveAI,
-      remainingQuota: Math.min(quotaCheck.remaining, access.remaining - 1),
-      timestamp: new Date().toISOString()
-    });
+    return finish(text, { remainingQuota: access.remaining - 1 });
   } catch (err) {
-    if (err.tutorDown) {
-      console.warn(err.message);
-      return res.status(503).json({ error: TUTOR_DOWN, tutorDown: true });
+    // الطالب وقّف الرد أو قفل الصفحة
+    if (gone.signal.aborted) return undefined;
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    const tutorDown = /^Gemini|^GEMINI_API_KEY/.test(err.message);
+    if (tutorDown) console.warn('Student tutor:', err.message);
+    else console.error('AI Chat Error:', err);
+    const error = tutorDown ? TUTOR_DOWN : 'حصلت مشكلة عندنا. جرّب تاني بعد شوية.';
+    if (res.headersSent) {
+      send({ error });
+      return res.end();
     }
-    console.error('AI Chat Error:', err);
-    return res.status(500).json({ error: 'تعذر التواصل مع المعلم الذكي حالياً، يرجى المحاولة بعد قليل.' });
+    return res.status(tutorDown ? 503 : 500).json({ error, tutorDown });
   }
 };
 
