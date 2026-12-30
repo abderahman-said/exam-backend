@@ -18,7 +18,9 @@ const SYSTEM = `أنت بتنقل أسئلة امتحان مصري من صورة
 - text: نص السؤال من غير رقمه ومن غير الاختيارات ومن غير الدرجة. مكان كل فراغ اكتب ...... .
 - options: نص كل اختيار بالترتيب من غير حرفه. لو الاختيارات نفسها رسومات، اكتب «الشكل» وجنبه الحرف المكتوب تحت كل رسمة.
 - المعادلات تتكتب نص عادي: x²، √(x+1)، (a+b)/c، 10⁻³، ≤، °، Ω. ممنوع LaTeX وعلامة $.
-- degree: الدرجة المكتوبة للسؤال في الورقة، أو 0 لو مش مكتوبة.
+- section: عنوان السؤال الرئيسي اللي الفرع ده تحته زي ما هو مكتوب، زي «السؤال الأول». نفس الكلام بالحرف مع كل فروعه. لو السؤال مش تحت سؤال رئيسي سيبه فاضي.
+- sectionDegree: الدرجة المكتوبة جنب عنوان السؤال الرئيسي لكل فروعه مع بعض، وكررها مع كل فرع. 0 لو مش مكتوبة. لو مكتوب «درجة لكل سؤال» أو «لكل فقرة» اكتبها في degree مع كل فرع، وsectionDegree 0.
+- degree: الدرجة المكتوبة للفرع ده لوحده، أو 0 لو مش مكتوبة. درجة السؤال الرئيسي مكانها sectionDegree بس، حتى لو تحته فرع واحد.
 
 الرسومات:
 - needsFigure: true لو السؤال معتمد على رسمة أو شكل أو رسم بياني أو دائرة أو جدول أو خريطة.
@@ -51,7 +53,8 @@ const SCHEMA = {
         properties: {
           number: text,
           type: { type: 'string', enum: ['MCQ', 'TRUE_FALSE', 'FILL_BLANK', 'ESSAY'] },
-          shared: text, text, options: { type: 'array', items: text }, degree: { type: 'number' },
+          shared: text, text, options: { type: 'array', items: text },
+          section: text, sectionDegree: { type: 'number' }, degree: { type: 'number' },
           needsFigure: { type: 'boolean' },
           figures: {
             type: 'array',
@@ -67,7 +70,7 @@ const SCHEMA = {
           continuesPrevious: { type: 'boolean' }, complete: { type: 'boolean' }, unclear: text
         },
         required: [
-          'number', 'type', 'shared', 'text', 'options', 'degree', 'needsFigure', 'figures', 'markedOption', 'solvedOption',
+          'number', 'type', 'shared', 'text', 'options', 'section', 'sectionDegree', 'degree', 'needsFigure', 'figures', 'markedOption', 'solvedOption',
           'answers', 'steps', 'explanation', 'confidence', 'continuesPrevious', 'complete', 'unclear'
         ]
       }
@@ -147,7 +150,7 @@ function toQuestion(raw) {
     number: String(raw.number || '').trim(), type,
     text: shared && !own.includes(shared) ? `${shared}\n${own}` : own,
     options: null, correctAnswer: '', steps: '', explanation: plainMath(raw.explanation),
-    degree: raw.degree > 0 && raw.degree <= 100 ? Math.round(raw.degree * 4) / 4 : 0,
+    degree: readDegree(raw.degree), section: plainMath(raw.section),
     continuesPrevious: Boolean(raw.continuesPrevious), complete: raw.complete !== false
   };
 
@@ -193,6 +196,44 @@ function toQuestion(raw) {
   return { question, doubts };
 }
 
+const readDegree = (value) => (value > 0 && value <= 100 ? Math.round(value * 4) / 4 : 0);
+
+/**
+ * درجة السؤال الرئيسي بتتقسم على فروعه بالتساوي. raws رد الموديل، وfound: [{ question, doubts }] بنفس الترتيب.
+ * القسمة هنا مش عند الموديل، لأنه ساعات بيدّي كل فرع درجة السؤال كله
+ */
+function splitSectionDegrees(raws, found) {
+  const sectionOf = (raw) => `${String(raw.section || '').trim()}|${readDegree(raw.sectionDegree)}`;
+  for (let start = 0, end; start < raws.length; start = end) {
+    for (end = start + 1; end < raws.length && sectionOf(raws[end]) === sectionOf(raws[start]);) end += 1;
+    const total = readDegree(raws[start].sectionDegree);
+    if (!total) continue;
+    const items = found.slice(start, end);
+    // كل فرع واخد درجة العنوان نفسها: دي مش درجته
+    const repeated = items.length > 1 && items.every(({ question }) => question.degree === total);
+    const open = repeated ? items : items.filter(({ question }) => !question.degree);
+    const written = repeated ? 0 : items.reduce((sum, { question }) => sum + question.degree, 0);
+    // أقل درجة ربع. لو الدرجة ماتكفيش الفروع، المدرس يحددها
+    let quarters = Math.round((total - written) * 4);
+    if (open.length === 0 || quarters < open.length) continue;
+    const uneven = quarters % open.length > 0;
+    open.forEach(({ question, doubts }, i) => {
+      const share = Math.ceil(quarters / (open.length - i));
+      quarters -= share;
+      question.degree = share / 4;
+      question.sharesDegree = items.length > 1;
+      if (uneven) doubts.push({ about: 'degree', message: `درجة السؤال الرئيسي (${total}) متقسّمة على فروعه، راجع درجة الفرع ده` });
+    });
+  }
+}
+
+// «اكتب البيانات على الرسم» مرة لرقم 1 ومرة لرقم 2: من غير الرقم السؤالين زي بعض، ومحدش يعرف المطلوب في كل واحد
+function nameTwins(found) {
+  const open = found.map(({ question }) => question).filter(q => q.type !== 'MCQ' && q.text && q.number);
+  const twins = open.filter(q => open.some(o => o !== q && o.text === q.text && o.number !== q.number));
+  twins.forEach(q => { q.text = `${q.text} (${q.number})`; });
+}
+
 async function addFigure(question, raw, page, doubts) {
   const boxes = raw.figures.map(f => f.box_2d);
   // قص واحد فاشل مايوقّفش باقي الأسئلة
@@ -222,12 +263,15 @@ async function extractQuestions(buffer, { deadline } = {}) {
       && ['options', 'figures', 'answers'].every(list => Array.isArray(q[list])))
   });
 
-  const questions = await Promise.all(answer.questions.slice(0, MAX_PAGE_QUESTIONS).map(async (raw) => {
-    const { question, doubts } = toQuestion(raw);
-    await addFigure(question, raw, page, doubts);
+  const raws = answer.questions.slice(0, MAX_PAGE_QUESTIONS);
+  const found = raws.map(toQuestion);
+  splitSectionDegrees(raws, found);
+  nameTwins(found);
+  const questions = await Promise.all(found.map(async ({ question, doubts }, i) => {
+    await addFigure(question, raws[i], page, doubts);
     return { ...question, doubts };
   }));
   return { examTitle: plainMath(answer.examTitle), questions };
 }
 
-module.exports = { extractQuestions, toQuestion, plainMath };
+module.exports = { extractQuestions, toQuestion, splitSectionDegrees, nameTwins, plainMath };
