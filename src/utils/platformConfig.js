@@ -45,10 +45,19 @@ function withoutOldPrices(data) {
   return rest;
 }
 
+// حد الشات القديم (5) اتحفظ مع باقي الإعدادات قبل ما الحد يبقى 60.
+// أي حفظ بعد التاريخ ده بيمشي زي ما الأدمن كتبه، حتى لو 5
+const AI_LIMIT_RAISED_AT = new Date('2026-12-30T10:05:00Z');
+function withoutOldAiLimit(data, savedAt) {
+  if (data.aiMonthlyLimit !== 5 || savedAt >= AI_LIMIT_RAISED_AT) return data;
+  const { aiMonthlyLimit: _old, ...rest } = data;
+  return rest;
+}
+
 async function getPlatformConfig() {
   try {
     const row = await prisma.platformConfig.findUnique({ where: { id: 'default' } });
-    const config = { ...DEFAULT_CONFIG, ...withoutOldPrices(row?.data || {}) };
+    const config = { ...DEFAULT_CONFIG, ...withoutOldAiLimit(withoutOldPrices(row?.data || {}), row?.updatedAt) };
     return { ...config, supportWhatsapp: config.supportWhatsapp || DEFAULT_CONFIG.supportWhatsapp, plans: config.plans.map(withEssays) };
   } catch (err) {
     if (!isMissingTable(err)) throw err;
