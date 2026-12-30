@@ -30,6 +30,7 @@ function readQuestion(q) {
     id: q.id, row: q, details, type, key, modelAnswer,
     text: details?.question || q.text || `السؤال ${q.questionIndex}`,
     degree: q.degree,
+    resultOnly: type === 'ESSAY' && details?.resultOnly === true, // المدرس: الناتج الصح من غير خطوات ياخد الدرجة كاملة
     figureUrl: details?.imageUrl || details?.diagramUrl || null
   };
 }
@@ -153,7 +154,7 @@ async function gradeOpenAnswers(entries, { examId, subject, deadline, track, onG
           rubrics ||= examRubrics(examId, { subject, deadline });
           const scales = await rubrics;
           return gradeEssays(await Promise.all(group.map(async ({ question, answerGiven, image }) => ({
-            questionText: question.text, modelAnswer: question.modelAnswer, rubric: scales.get(question.id),
+            questionText: question.text, modelAnswer: question.modelAnswer, rubric: scales.get(question.id), resultOnly: question.resultOnly,
             studentText: answerGiven, image, figure: await readImage(question.figureUrl), maxDegree: question.degree
           }))), { subject, deadline });
         });

@@ -18,7 +18,7 @@ const sameText = (value) => String(value ?? '').normalize('NFC')
 const readingOf = (value) => compact(normalize(value));
 
 /** نفس السؤال بنفس إجابته المعتمدة، حتى لو في امتحان تاني */
-const questionPrint = (q) => JSON.stringify([q.type, sameText(q.text), sameText(q.type === 'ESSAY' ? q.modelAnswer : q.key), q.figureUrl || '']);
+const questionPrint = (q) => JSON.stringify([q.type, sameText(q.text), sameText(q.type === 'ESSAY' ? q.modelAnswer : q.key), q.figureUrl || '', ...(q.resultOnly ? ['resultOnly'] : [])]);
 
 /** نسخ الأسئلة دي في كل امتحانات المدرس: Map من بصمة السؤال لأسئلته */
 async function sameQuestions(teacherId, questions) {

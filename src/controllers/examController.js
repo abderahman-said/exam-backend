@@ -26,6 +26,7 @@ const {
 const { editQuestion } = require('../services/questionEdit');
 const { isConfigured: isAIConfigured } = require('../services/gemini');
 const { AI_KIND, trackAI, trackEssays } = require('../utils/aiUsage');
+const { logPaper, logDecisions, paperAccuracy } = require('../utils/paperAccuracy');
 const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
 const { claimGrading, releaseGrading } = require('../utils/gradingLock');
 const { NO_GRADE, hasNoGrade, canRetry, gradingState } = require('../utils/gradingState');
@@ -47,7 +48,7 @@ const { getPlatformConfig } = require('../utils/platformConfig');
 const { getPhoneVariants } = require('../utils/studentIdentity');
 const {
   fileUrl, newPaper, extractQuestionImage, getPaperPages,
-  saveAnswerImage, getAnswerImages, deleteUnusedAnswerImages, readImage, sendFileError
+  saveAnswerImage, savePaperPhotos, getAnswerImages, deleteUnusedAnswerImages, readImage, sendFileError
 } = require('../utils/files');
 
 // دالة ذكية لتحليل مفتاح الحل السريع كما في صور ClassA
@@ -391,6 +392,7 @@ exports.getExamDetails = async (req, res) => {
           orderBy: { score: 'desc' },
           include: {
             student: { select: { parentPhone: true } },
+            images: { where: { page: { not: null } }, orderBy: { page: 'asc' }, select: { id: true } }, // صور ورقته لو اتصحّحت من «ورق الفصل»
             answers: {
               include: { question: true }
             }
@@ -404,7 +406,7 @@ exports.getExamDetails = async (req, res) => {
     }
 
     // الرقم اللي الطالب كتبه وقت الدخول ممكن يكون رقمه هو، فالمسجل عند المدرس أولى
-    const allAttempts = (exam.attempts || []).map(({ student, ...att }) => ({ ...att, parentPhone: student?.parentPhone || att.parentPhone }));
+    const allAttempts = (exam.attempts || []).map(({ student, images, ...att }) => ({ ...att, paperPhotos: images.map(image => fileUrl(image.id)), parentPhone: student?.parentPhone || att.parentPhone }));
     // اللي دخل وماسلّمش مش صفر: مابيتحسبش في النتايج، وبيظهر للمدرس لوحده
     const attempts = allAttempts.filter(a => a.isCompleted);
     exam.attempts = attempts;
@@ -480,6 +482,7 @@ exports.getExamDetails = async (req, res) => {
             correctAnswer: question?.modelAnswer || ans.question?.correctAnswer || '',
             studentAnswer: ans.answerGiven,
             answerImageUrl: ans.answerImageUrl,
+            paperPhotos: att.paperPhotos,
             degreeEarned: ans.degreeEarned,
             hasSuggestion: canApprove(ans),
             maxDegree: ans.question?.degree || 1,
@@ -1037,13 +1040,17 @@ exports.approveSuggestedGrades = async (req, res) => {
     if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
 
     // الدرجات المقترحة محسوبة في المجموع من الأول، فالاعتماد مابيغيّرش مجموع حد
-    const { count } = await prisma.studentAnswer.updateMany({
+    const approved = await prisma.studentAnswer.findMany({
       where: {
         id: { in: answerIds }, attempt: { examId: exam.id }, needsReview: true, appealStatus: { not: 'PENDING' },
         OR: [{ reviewReason: null }, { reviewReason: { notIn: NO_GRADE } }]
       },
-      data: { needsReview: false }
+      select: { id: true, attemptId: true, questionId: true, degreeEarned: true }
     });
+    const { count } = await prisma.studentAnswer.updateMany({
+      where: { id: { in: approved.map(a => a.id) }, needsReview: true }, data: { needsReview: false }
+    });
+    await logDecisions(exam.id, approved.map(a => ({ ...a, final: a.degreeEarned })));
     return res.json({ approved: count });
   } catch (err) {
     console.error('Approve suggested grades error:', err);
@@ -1752,7 +1759,7 @@ exports.aiGradeEssay = async (req, res) => {
       const figure = await readImage(question.figureUrl);
       essay = {
         questionText: question.text, modelAnswer: question.modelAnswer, studentText: answer.answerGiven,
-        image: await readImage(answer.answerImageUrl), figure, maxDegree: question.degree, subject
+        image: await readImage(answer.answerImageUrl), figure, maxDegree: question.degree, subject, resultOnly: question.resultOnly
       };
       prepareRubric = async () => (await examRubrics(answer.attempt.exam.id, { subject, deadline }).catch(() => null))?.get(question.id);
     } else {
@@ -1917,6 +1924,7 @@ exports.getPaperKey = async (req, res) => {
     if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
     return res.json({
       exam: { id: exam.id, title: exam.title, totalDegree: exam.totalDegree },
+      resultOnly: exam.questions.map(readQuestion).some(q => q.resultOnly),
       questions: exam.questions.map(readQuestion).map(q => ({
         id: q.id, number: q.row.questionIndex, type: q.type, text: q.text, degree: q.degree,
         answer: q.type === 'MCQ' && q.details?.options?.[q.key] ? `(${q.key}) ${q.details.options[q.key]}` : q.modelAnswer
@@ -1952,7 +1960,7 @@ async function readPrintedSheet(pages, exam, req) {
     return paperError(`خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, 403);
   }
   await logScanReading({ teacherId: req.user.id, examId: exam.id, questionCount: exam.questions.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
-  return { studentName: '', match: null, items: sheet.items, weakRead: false };
+  return { studentName: '', match: null, items: sheet.items, weakRead: false, printed: true };
 }
 
 async function gradeHandwritten(papers, exam, { teacherId, deadline }) {
@@ -2020,7 +2028,33 @@ exports.gradeKeyedPaper = async (req, res) => {
   }
 };
 
-// تسجيل ورقة راجعها المدرس: { studentName, parentPhone, replace, answers: [{ questionId, answer, awarded, needsReview, reviewReason, note }] }
+// ميزان الفصل: الناتج الصح من غير خطوات ياخد الدرجة كاملة ولا درجة الناتج بس. محفوظ مع أسئلة الامتحان
+exports.setGradingRule = async (req, res) => {
+  try {
+    if (typeof req.body.resultOnly !== 'boolean') return res.status(400).json({ error: 'اختار طريقة التصحيح الأول' });
+    const exam = await paperExam(req);
+    if (!exam) return res.status(404).json({ error: 'الامتحان غير موجود' });
+    await prisma.$transaction(exam.questions.map(readQuestion).filter(q => q.type === 'ESSAY').map(q => prisma.question.update({
+      where: { id: q.id }, data: { text: JSON.stringify({ ...q.details, resultOnly: req.body.resultOnly }) }
+    })));
+    return res.json({ resultOnly: req.body.resultOnly });
+  } catch (err) {
+    console.error('Grading rule error:', err);
+    return res.status(500).json({ error: 'الاختيار مااتحفظش. جرّب تاني.' });
+  }
+};
+
+exports.getPaperAccuracy = async (req, res) => {
+  try {
+    return res.json(await paperAccuracy({ teacherId: req.user.id }));
+  } catch (err) {
+    console.error('Paper accuracy error:', err);
+    return res.status(500).json({ error: 'أرقام الدقة مااتحمّلتش.' });
+  }
+};
+
+// تسجيل ورقة راجعها المدرس: { studentName, parentPhone, replace, answers: [{ questionId, answer, awarded, needsReview, reviewReason, note, suggested, flagged }], images }
+// suggested وflagged: اقتراح التصحيح التلقائي قبل ما المدرس يعدّل، لعدّاد الدقة
 exports.saveKeyedPaper = async (req, res) => {
   try {
     const { answers, replace = false } = req.body;
@@ -2050,9 +2084,25 @@ exports.saveKeyedPaper = async (req, res) => {
         aiFeedback: String(given.note || '').slice(0, 1000) || null
       };
     });
+    const pages = (Array.isArray(req.body.images) ? req.body.images.filter(Boolean).slice(0, MAX_PAPER_PAGES) : [])
+      .map(image => Buffer.from(parseSheetImage(image, 'image/jpeg').imageBase64, 'base64'));
     const attempt = await savePaper(exam, { name, phone, score: sumDegrees(rows), answers: rows, saved });
-    return res.status(201).json({ attempt: { id: attempt.id, studentName: name, score: attempt.score, totalDegree: exam.totalDegree } });
+    // الدرجة أهم من الصورة: لو الصور ماتحفظتش الدرجة بتفضل، والمدرس بيعرف
+    const photosSaved = pages.length === 0 || await savePaperPhotos(attempt.id, pages).then(() => true, err => {
+      console.error('Paper photos not saved:', err.message);
+      return false;
+    });
+    await logPaper({
+      teacherId: req.user.id, examId: exam.id, attemptId: attempt.id, replaced: saved.map(old => old.id),
+      items: exam.questions.map((q, i) => ({ q, given: byId.get(q.id), row: rows[i] }))
+        .filter(({ given }) => Number.isFinite(given.suggested))
+        .map(({ q, given, row }) => ({
+          id: q.id, type: readQuestion(q).type, ai: given.suggested, final: row.degreeEarned, flagged: Boolean(given.flagged), open: row.needsReview
+        }))
+    });
+    return res.status(201).json({ photosSaved, attempt: { id: attempt.id, studentName: name, score: attempt.score, totalDegree: exam.totalDegree } });
   } catch (err) {
+    if (sendFileError(res, err)) return undefined;
     console.error('Save keyed paper error:', err);
     return res.status(500).json({ error: 'الدرجة مااتسجلتش. جرّب تاني.' });
   }
@@ -2187,6 +2237,7 @@ exports.updateStudentAnswerGrade = async (req, res) => {
     });
 
     const newTotalScore = await refreshScore(attemptId);
+    await logDecisions(attempt.examId, [{ attemptId, questionId: targetAnswer.questionId, final: newDegree }]);
 
     return res.json({
       success: true,

@@ -23,6 +23,8 @@ const REVIEW = {
   UNCLEAR: 'مش واضحة في الصورة',
   UNSURE: 'التصحيح التلقائي مش متأكد',
   READ_TWICE: 'اتقرت مرتين بشكل مختلف',
+  LIGHT: 'اتصحّحت بموديل أخف لوحده، بص على الدرجة',
+  ONCE: 'اتقرت مرة واحدة بس، بص على الدرجة',
   SEEN_ONCE: 'السؤال ظهر في قراءة واحدة بس',
   MANY: 'الطالب معلّم على أكتر من اختيار',
   NO_KEY: 'الإجابة الصح مش مؤكدة',
@@ -208,7 +210,8 @@ function mergeLooks(looks, defaultDegree) {
   const sameCount = (look) => looks.filter(l => l.length === look.length).length;
   const base = looks.find(look => sameCount(look) > 1) || looks[0];
   const others = looks.filter(look => look !== base).map(look => pairItems(base, look));
-  const items = others.length === 0 ? base : base.map((item, i) => settle(item, others[0][i], others[1]?.[i]));
+  // قراءة واحدة من غير تأكيد: المكتوب بخط الإيد درجته اقتراح
+  const items = others.length === 0 ? base.map(item => (item.studentAnswer && !CHOICE_TYPES.includes(item.type) ? doubtful(item, REVIEW.ONCE) : item)) : base.map((item, i) => settle(item, others[0][i], others[1]?.[i]));
   return items.slice(0, MAX_ITEMS).map((item, i) => {
     const degree = Math.round((item.degree || defaultDegree) * 100) / 100;
     const { share, reviewReason, ...rest } = item;

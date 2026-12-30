@@ -1,3 +1,4 @@
+const { PAPER_OUTCOME, paperAccuracy } = require('../utils/paperAccuracy');
 const prisma = require('../prisma');
 const { temporaryPassword, hashTemporary } = require('../utils/passwords');
 const { DAY_MS, daysUntil, PAYMENT_KIND, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
@@ -217,11 +218,11 @@ exports.getPilotMetrics = async (req, res) => {
     const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
     const createdAt = { gte: new Date(Date.now() - days * DAY_MS) };
 
-    const [config, readings, usage, teachers] = await Promise.all([
+    const [config, readings, usage, teachers, paperCheck] = await Promise.all([
       getPlatformConfig(),
       prisma.scanReading.groupBy({
         by: ['teacherId', 'outcome', 'doubtful'],
-        where: { createdAt },
+        where: { createdAt, outcome: { not: PAPER_OUTCOME } }, // ورق خط الإيد ليه عدّاد لوحده
         _count: { _all: true },
         _sum: { questionCount: true, correctedAnswers: true }
       }),
@@ -237,7 +238,8 @@ exports.getPilotMetrics = async (req, res) => {
           payments: { where: { status: 'APPROVED', periodMonths: { gte: 1 } }, select: { id: true } },
           groups: { select: { _count: { select: { students: { where: { status: 'APPROVED' } } } } } }
         }
-      })
+      }),
+      paperAccuracy({ days })
     ]);
 
     const summarize = (readingRows, usageRows, students) => {
@@ -290,6 +292,7 @@ exports.getPilotMetrics = async (req, res) => {
     return res.json({
       days,
       pilotMode: config.pilotMode,
+      paperCheck,
       // تكلفة الـ AI للطالب محسوبة على طلاب المعلمين اللي استخدموا المنصة في الفترة
       totals: summarize(readings, usage, active.reduce((n, r) => n + r.students, 0)),
       renewal: { due: dueForRenewal.length, renewed: renewed.length },

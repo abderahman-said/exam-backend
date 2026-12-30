@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const sharp = require('sharp');
 const prisma = require('../prisma');
 const { isMissingTable } = require('./platformConfig');
 
@@ -65,6 +66,13 @@ async function saveAnswerImage(attemptId, upload) {
   return fileUrl(image.id);
 }
 
+// صور ورقة صحّحها المدرس، مربوطة بنتيجة الطالب وبتتمسح معاها. page بيفرّقها عن صور إجابات الأونلاين
+async function savePaperPhotos(attemptId, pages) {
+  const small = await Promise.all(pages.map(page => sharp(page).rotate().flatten({ background: '#fff' })
+    .resize({ width: 1500, height: 1500, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 65 }).toBuffer()));
+  await prisma.uploadedFile.createMany({ data: small.map((data, page) => newImage(data, { attemptId, page })) });
+}
+
 // صور إجابات المحاولة دي بس: رابط صورة طالب تاني مابيتقبلش. Map من الرابط للصورة
 async function getAnswerImages(attemptId, urls) {
   const ids = urls.map(fileIdFrom).filter(Boolean);
@@ -128,5 +136,5 @@ function sendFileError(res, err) {
 
 module.exports = {
   fileError, fileUrl, newPaper, extractQuestionImage, readImage, getPaperPages,
-  saveAnswerImage, getAnswerImages, deleteUnusedAnswerImages, sendFile, sendFileError
+  saveAnswerImage, savePaperPhotos, getAnswerImages, deleteUnusedAnswerImages, sendFile, sendFileError
 };

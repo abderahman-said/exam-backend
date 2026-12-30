@@ -15,6 +15,12 @@ const REVIEW = {
   ON_PAPER: 'إجابتها مكتوبة على الورقة، صحّحها بنفسك'
 };
 
+// ميزان واحد لكل الطلبة، على الموقع وعلى الورق. من غيره كل موديل بيقرر لوحده، ونفس الإجابة بتاخد درجات مختلفة
+const SCALE_RULES = `- القانون: لو الطالب عوّض بالأرقام الصح على طول من غير ما يكتب القانون برموزه، عنصر القانون FULL. التعويض الصح فيه المعلومتين (القانون والتعويض)، فالاتنين FULL بنفس السطر.
+- الوحدة: لو الناتج صح والوحدة ناقصة، عنصر الناتج ياخد نص درجته. ولو الوحدة غلط، نفس الكلام.
+- الناتج الصح لوحده من غير أي خطوات: ياخد عنصر الناتج بس. ولو السؤال مكتوب فيه resultOnly = true، المدرس عايز الناتج الصح لوحده ياخد كل العناصر FULL.
+- لو الناتج النهائي غلط، عنصر الناتج NONE حتى لو الخطوات اللي قبله صح.`;
+
 const MAX_ANSWER_CHARS = 8000;
 const CONFIDENCE = { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] };
 const round = (n, step = 0.25) => Math.round(n / step) * step;
@@ -130,6 +136,7 @@ items فيها إجابات طالب واحد. صحّح كل سؤال لوحده
 2. قارن بالمعنى مش بالألفاظ: مرادفات، وعامية، وترتيب مختلف، ورموز بدل الكلام، وأي طريقة حل تانية صح، كلها تاخد الدرجة. ماتخصمش على الإملاء أو الأسلوب، إلا لو السؤال نفسه عن اللغة. لو الطالب كتب معلومة صح علمياً وبتجاوب السؤال بس مش في الإجابة النموذجية، احسبها وخلّي confidence = MEDIUM.
 3. نفس الكلمات مش معناها إجابة صح: خد بالك من النفي (لا، غير، ليس)، والعلاقة المعكوسة (طردي وعكسي، يزيد ويقل)، والسبب مكان النتيجة، والإشارة والوحدة، والمصطلحات القريبة في الكتابة (ميتوزي وميوزي، كبريتات وكبريتيد). لو المعنى معكوس العنصر NONE. كلام عام من غير المعلومة المطلوبة مش إجابة.
 4. في المسائل راجع الحسابات بنفسك خطوة خطوة. لو الطالب غلط في خطوة وكمّل بعدها بطريقة صح على رقمه الغلط، يخسر درجة الخطوة دي والناتج النهائي بس. لو كتب الناتج الصح من غير خطوات، ياخد درجة الناتج بس. ولو الناتج طلع صح بالصدفة من قانون غلط، درجة الناتج NONE.
+${SCALE_RULES}
 5. لو الطالب كتب إجابتين عكس بعض لنفس العنصر، العنصر NONE. إعادة كتابة السؤال مش إجابة. نفس الجملة ماتاخدش درجة عنصرين، إلا لو فيها المعلومتين. حتى لو كذا عنصر في rubric مكتوبين زي بعض، رد على كل واحد منهم بالـ id بتاعه. ترقيم العناصر بيبدأ من 1 في كل سؤال.
    العنصر اللي أوله «واحد من:»: اكتب في matched البديل اللي كلام الطالب معناه، منسوخ من العنصر نفسه. لو جملتين معناهم نفس البديل بكلام مختلف («الشمس» و«أشعة الشمس»)، دي إجابة واحدة: التانية NONE. أي عنصر تاني، سيب matched فاضية.
 6. status: FULL العنصر كامل وصح، PARTIAL جزء منه صح (نص درجة العنصر في العادي)، NONE مش موجود أو غلط. awarded درجة العنصر.
@@ -257,6 +264,7 @@ const askForEssays = (items, models, { subject, deadline }) => askTogether(items
       items: group.map((e, i) => ({
         id: i + 1, question: e.questionText, modelAnswer: e.modelAnswer || '',
         rubric: e.rubric.points.map((p, k) => ({ id: k + 1, requirement: p.requirement, marks: p.marks })),
+        ...(e.resultOnly ? { resultOnly: true } : {}),
         studentAnswer: e.typed, hasAnswerPhoto: Boolean(e.image)
       }))
     })
@@ -599,4 +607,4 @@ function isKeyRight(q, r) {
   return r.agrees || (q.type === 'FILL_BLANK' && matchFillBlank(r.answer, key, q.text) === MATCH.RIGHT);
 }
 
-module.exports = { buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, gradeShortDirectly, checkAnswerKey, matchChoice, REVIEW };
+module.exports = { SCALE_RULES, buildRubrics, isRubric, gradeEssays, essayNote, sameAsModel, gradeShortAnswers, gradeShortDirectly, checkAnswerKey, matchChoice, REVIEW };
