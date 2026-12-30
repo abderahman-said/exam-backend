@@ -4,9 +4,18 @@ const { getPlatformConfig, isMissingTable } = require('./platformConfig');
 // أنواع طلبات الدفع. نميّزها بـ periodMonths حتى لا نحتاج تعديل قاعدة البيانات:
 // - تجديد (periodMonths >= 1): يدفع عن كل طلابه، ويحدد السعة ويمد الاشتراك.
 // - زيادة (periodMonths = 0): مقاعد إضافية للفترة الحالية فقط، بدون مد الاشتراك.
-const PAYMENT_KIND = { RENEWAL: 'RENEWAL', TOPUP: 'TOPUP' };
-const paymentKind = (payment) =>
-  payment.periodMonths === 0 ? PAYMENT_KIND.TOPUP : PAYMENT_KIND.RENEWAL;
+// - باقة ورق (periodMonths = -1): studentCount هنا عدد ورق، والحساب واشتراكه زي ما هم.
+const PAYMENT_KIND = { RENEWAL: 'RENEWAL', TOPUP: 'TOPUP', PAPERS: 'PAPERS' };
+const PAPERS_PERIOD = -1;
+const paymentKind = ({ periodMonths }) => {
+  if (periodMonths === PAPERS_PERIOD) return PAYMENT_KIND.PAPERS;
+  return periodMonths === 0 ? PAYMENT_KIND.TOPUP : PAYMENT_KIND.RENEWAL;
+};
+
+/** باقة الورق المعروضة للبيع، أو null لو الأدمن لسه ماحددش سعرها */
+const quotePaperPack = ({ paperPack }) => (paperPack?.price > 0
+  ? { kind: PAYMENT_KIND.PAPERS, periodMonths: PAPERS_PERIOD, studentCount: paperPack.papers, amount: paperPack.price }
+  : null);
 
 // هامش الأوراق الممسوحة فوق السعة، لأن قراءة اسم نفس الطالب ممكن تختلف بين مسحتين
 const SCAN_TOLERANCE = 1.2;
@@ -69,6 +78,11 @@ async function hasPaidSubscription(teacherId, db = prisma) {
 
 // تطبيق دفعة معتمدة على حساب المعلم. تُستدعى داخل transaction
 async function applyPayment(tx, payment) {
+  // رصيد الورق بيتحسب من الدفعات المعتمدة نفسها (utils/essayQuota.js)
+  if (paymentKind(payment) === PAYMENT_KIND.PAPERS) {
+    return tx.teacher.findUnique({ where: { id: payment.teacherId } });
+  }
+
   if (paymentKind(payment) === PAYMENT_KIND.TOPUP) {
     // زيادة السعة فقط، بدون مد الاشتراك
     return tx.teacher.update({
@@ -130,7 +144,7 @@ function canStartTrial(teacher, hasPaid, config) {
 async function startTrial(teacherId, config) {
   if (config.trialDays === 0) return false;
   const { count } = await prisma.teacher.updateMany({
-    where: { id: teacherId, ...NEVER_TRIED, payments: { none: { status: 'APPROVED' } } },
+    where: { id: teacherId, ...NEVER_TRIED, payments: { none: { status: 'APPROVED', periodMonths: { gte: 0 } } } },
     data: newTrial(config)
   });
   return count === 1;
@@ -262,6 +276,8 @@ module.exports = {
   GRACE_DAYS,
   daysUntil,
   PAYMENT_KIND,
+  PAPERS_PERIOD,
+  quotePaperPack,
   SCAN_TOLERANCE,
   DEFAULT_STUDENT_LIMIT,
   paymentKind,

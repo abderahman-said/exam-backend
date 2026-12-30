@@ -27,7 +27,7 @@ const { editQuestion } = require('../services/questionEdit');
 const { isConfigured: isAIConfigured } = require('../services/gemini');
 const { AI_KIND, trackAI, trackEssays } = require('../utils/aiUsage');
 const { logPaper, logDecisions, paperAccuracy } = require('../utils/paperAccuracy');
-const { getEssayQuota, reserveEssays } = require('../utils/essayQuota');
+const { getEssayQuota, getPaperBalance, reserveEssays } = require('../utils/essayQuota');
 const { claimGrading, releaseGrading } = require('../utils/gradingLock');
 const { NO_GRADE, hasNoGrade, canRetry, gradingState } = require('../utils/gradingState');
 const { toStudentQuestion } = require('../utils/studentQuestion');
@@ -905,7 +905,7 @@ async function reserveEssayEntries(entries, { exam, studentId }) {
   const essays = entries.filter(e => e.question.type === 'ESSAY');
   if (essays.length === 0 || !isAIConfigured()) return;
   try {
-    const usageIds = await reserveEssays(exam.teacherId, essays.length, studentId);
+    const usageIds = await reserveEssays(exam.teacherId, essays.length, { studentId });
     usageIds.forEach((usageId, i) => { essays[i].usageId = usageId; });
     await prisma.studentAnswer.updateMany({
       where: { id: { in: essays.slice(usageIds.length).map(e => e.id) }, needsReview: true, reviewReason: REVIEW.UNAVAILABLE },
@@ -1795,6 +1795,12 @@ async function essayLimitMessage(teacherId) {
     : `خلّصت حد تصحيح المقالي بتاع الشهر ده (${limit}). صحّحها بنفسك، أو اختار باقة أكبر من صفحة «الاشتراك». الحد بيتجدد أول كل شهر.`;
 }
 
+// ورقة كاملة بخط الإيد: رصيد الشهر وباقات الورق خلصوا
+async function paperBalanceMessage(teacherId) {
+  const { monthly } = await getPaperBalance(teacherId);
+  return `رصيدك من تصحيح الورق خلص.${monthly.isTrial ? '' : ' رصيد الشهر بيتجدد أول كل شهر.'} زوّد ورق، أو اختار باقة من صفحة «الاشتراك».`;
+}
+
 const sendEssayLimit = async (res, teacherId) => res.status(403).json({ error: await essayLimitMessage(teacherId), essayLimitReached: true });
 
 /**
@@ -1870,12 +1876,12 @@ exports.aiGradePaper = async (req, res) => {
     // ورقة بابل شيت مطبوعة من امتحان على الموقع بتتصحّح بمفتاحه، من غير ذكاء اصطناعي
     const sheet = await gradeOwnSheet(pages, req.user.id);
 
-    const [usageId] = await reserveEssays(req.user.id, 1);
-    if (!usageId) return sendEssayLimit(res, req.user.id);
     if (sheet) {
-      await prisma.aiUsage.updateMany({ where: { id: usageId }, data: { model: 'sheet-reader' } });
-      return res.json({ success: true, paper: sheet });
+      const blocked = await countPrintedSheet(req, sheet);
+      return blocked ? res.status(blocked.status).json({ error: blocked.error }) : res.json({ success: true, paper: sheet });
     }
+    const [usageId] = await reserveEssays(req.user.id, 1, { usePack: true });
+    if (!usageId) return res.status(403).json({ error: await paperBalanceMessage(req.user.id), balanceEmpty: true });
     const [paper] = await trackEssays([usageId], async () => {
       const graded = await gradePaper(pages, {
         teacherKey: String(req.body.modelAnswer || '').slice(0, 8000),
@@ -1942,6 +1948,16 @@ exports.getPaperKey = async (req, res) => {
 const MAX_PAPERS_TOGETHER = 4;
 const paperError = (error, status = 422) => ({ error, status });
 
+/** البابل شيت المطبوع مابيتخصمش من رصيد خط الإيد. ليه حد شهري في المجانية بس. بيرجّع خطأ لو الحد خلص */
+async function countPrintedSheet(req, sheet) {
+  const { paperLimit } = req.subscription;
+  if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
+    return paperError(`خلّصت ورق البابل شيت المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, 403);
+  }
+  await logScanReading({ teacherId: req.user.id, examId: sheet.bubbleSheet.examId, questionCount: sheet.items.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
+  return null;
+}
+
 /** بابل شيت مطبوع من الموقع: من غير ذكاء اصطناعي. null: ورقة عادية */
 async function readPrintedSheet(pages, exam, req) {
   let sheet;
@@ -1955,16 +1971,13 @@ async function readPrintedSheet(pages, exam, req) {
   }
   if (!sheet) return null;
   if (sheet.bubbleSheet.examId !== exam.id) return paperError(`دي ورقة امتحان «${sheet.title}»، مش الامتحان ده.`);
-  const { paperLimit } = req.subscription;
-  if (paperLimit !== null && await countPapersThisMonth(req.user.id) >= paperLimit) {
-    return paperError(`خلّصت الورق المجاني بتاع الشهر ده (${paperLimit}). اختار باقة من صفحة «الاشتراك» علشان تكمّل تصحيح.`, 403);
-  }
-  await logScanReading({ teacherId: req.user.id, examId: exam.id, questionCount: exam.questions.length, outcome: 'AUTO', answers: sheet.items.map(item => item.answer) });
+  const blocked = await countPrintedSheet(req, sheet);
+  if (blocked) return blocked;
   return { studentName: '', match: null, items: sheet.items, weakRead: false, printed: true };
 }
 
 async function gradeHandwritten(papers, exam, { teacherId, deadline }) {
-  const usageIds = await reserveEssays(teacherId, papers.length);
+  const usageIds = await reserveEssays(teacherId, papers.length, { usePack: true });
   const covered = papers.slice(0, usageIds.length);
   let graded = [];
   if (covered.length > 0) {
@@ -1993,7 +2006,7 @@ async function gradeHandwritten(papers, exam, { teacherId, deadline }) {
     });
   }
   if (covered.length === papers.length) return graded;
-  const limit = paperError(await essayLimitMessage(teacherId), 403);
+  const limit = { ...paperError(await paperBalanceMessage(teacherId), 403), balanceEmpty: true };
   return papers.map((_, i) => graded[i] || limit);
 }
 

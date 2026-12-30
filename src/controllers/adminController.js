@@ -1,10 +1,11 @@
 const { PAPER_OUTCOME, paperAccuracy } = require('../utils/paperAccuracy');
 const prisma = require('../prisma');
 const { temporaryPassword, hashTemporary } = require('../utils/passwords');
-const { DAY_MS, daysUntil, PAYMENT_KIND, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
+const { DAY_MS, daysUntil, PAYMENT_KIND, PAPERS_PERIOD, quotePaperPack, DEFAULT_STUDENT_LIMIT, paymentKind, countActiveStudents, isSubscriptionExpired, isOnFreePlan, studentLimitOf, quotePlan, hasPaidSubscription, applyPayment } = require('../utils/subscription');
 const { getPlatformConfig, parseConfigPatch, savePlatformConfig, isMissingTable } = require('../utils/platformConfig');
 const { describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
-const { AI_KIND, costEGP } = require('../utils/aiUsage');
+const { getPaperBalance } = require('../utils/essayQuota');
+const { AI_KIND, ESSAY_KINDS, costEGP } = require('../utils/aiUsage');
 
 // نتابع المعلم من أسبوع قبل ميعاد الانتهاء لحد شهر بعده
 const FOLLOW_UP_DAYS = { before: 7, after: 30 };
@@ -27,7 +28,7 @@ exports.getPlatformStats = async (req, res) => {
       prisma.examAttempt.count(),
       prisma.subscriptionPayment.findMany({
         where: { status: 'APPROVED' },
-        select: { amount: true, teacherId: true, approvedAt: true }
+        select: { amount: true, teacherId: true, approvedAt: true, periodMonths: true }
       }),
       prisma.subscriptionPayment.findMany({
         where: { status: 'PENDING' },
@@ -40,7 +41,7 @@ exports.getPlatformStats = async (req, res) => {
 
     const sum = (payments) => payments.reduce((total, p) => total + p.amount, 0);
     const monthAgo = new Date(Date.now() - 30 * DAY_MS);
-    const paidIds = new Set(approvedPayments.map(p => p.teacherId));
+    const paidIds = new Set(approvedPayments.filter(p => p.periodMonths !== PAPERS_PERIOD).map(p => p.teacherId));
 
     return res.json({
       stats: {
@@ -121,11 +122,15 @@ exports.getAllTeachers = async (req, res) => {
   }
 };
 
+const packMessage = async (teacher, papers) =>
+  `اتضاف ${papers} ورقة لرصيد ${teacher.name}. رصيد التصحيح دلوقتي: ${(await getPaperBalance(teacher.id)).left} ورقة.`;
+
 // تفعيل باقة لمعلم اتفق ودفع على واتساب. بتتسجل كدفعة معتمدة علشان تظهر في الدخل ونسبة التجديد
 // { planStudents, amount } باقة من القائمة (amount للتأكد إن السعر ماتغيرش) | { customStudents, amount } سعر خاص لمدة شهر
+// | { paperPack: true, amount } باقة ورق زيادة، من غير تغيير في الاشتراك
 exports.activatePlan = async (req, res) => {
   try {
-    const { planStudents, customStudents, note } = req.body;
+    const { planStudents, customStudents, paperPack, note } = req.body;
     const amount = Number(req.body.amount);
 
     const teacher = await prisma.teacher.findUnique({ where: { id: req.params.id } });
@@ -134,7 +139,14 @@ exports.activatePlan = async (req, res) => {
     }
 
     let quote;
-    if (customStudents !== undefined) {
+    const isPack = paperPack === true;
+    if (isPack) {
+      quote = quotePaperPack(await getPlatformConfig());
+      if (!quote) return res.status(400).json({ error: 'حدد سعر باقة الورق من إعدادات الباقات الأول' });
+      if (quote.amount !== amount) {
+        return res.status(409).json({ error: `سعر باقة الورق بقى ${quote.amount} ج.م. حدّث الصفحة وراجع قبل التفعيل.` });
+      }
+    } else if (customStudents !== undefined) {
       const students = Number(customStudents);
       if (!Number.isInteger(students) || students < 1 || !Number.isFinite(amount) || amount < 0) {
         return res.status(400).json({ error: 'اكتب عدد طلاب ومبلغ صحيحين' });
@@ -154,7 +166,7 @@ exports.activatePlan = async (req, res) => {
 
     const newLimit = quote.periodMonths === 0 ? teacher.studentLimit + quote.studentCount : quote.studentCount;
     const activeStudents = await countActiveStudents(teacher.id);
-    if (newLimit < activeStudents) {
+    if (!isPack && newLimit < activeStudents) {
       return res.status(400).json({ error: `المعلم عنده ${activeStudents} طالب، والباقة دي أصغر من كده.` });
     }
 
@@ -166,7 +178,7 @@ exports.activatePlan = async (req, res) => {
       if (pending) return { error: 'المعلم ده عنده تحويل منتظر المراجعة. اعتمده أو ارفضه الأول.' };
 
       const justActivated = await tx.subscriptionPayment.findFirst({
-        where: { teacherId: teacher.id, status: 'APPROVED', approvedAt: { gte: new Date(Date.now() - 60 * 1000) } }
+        where: { teacherId: teacher.id, status: 'APPROVED', approvedAt: { gte: new Date(Date.now() - 60 * 1000) }, periodMonths: isPack ? PAPERS_PERIOD : { gte: 0 } }
       });
       if (justActivated) return { error: 'الباقة لسه متفعّلة من أقل من دقيقة. حدّث الصفحة واتأكد قبل ما تفعّل تاني.' };
 
@@ -189,6 +201,9 @@ exports.activatePlan = async (req, res) => {
       return res.status(409).json({ error: result.error });
     }
 
+    if (isPack) {
+      return res.status(201).json({ message: await packMessage(teacher, quote.studentCount), payment: result.payment });
+    }
     return res.status(201).json({
       message: `تم تفعيل الباقة لـ ${teacher.name}: لحد ${result.teacher.studentLimit} طالب، حتى ${result.teacher.subscriptionExpiresAt.toLocaleDateString('ar-EG', { timeZone: 'Africa/Cairo' })}.`,
       payment: result.payment
@@ -252,7 +267,7 @@ exports.getPilotMetrics = async (req, res) => {
       // ورق وصل للقراءة فعلاً (من غير أعطال الخدمة)
       const papers = count(r => r.outcome !== 'ERROR');
       const aiCost = cost(usageRows);
-      const essayRows = usageRows.filter(r => r.kind === AI_KIND.ESSAY);
+      const essayRows = usageRows.filter(r => ESSAY_KINDS.includes(r.kind));
       return {
         papers,
         clearRate: papers > 0 ? count(r => r.outcome !== 'ERROR' && r.outcome !== 'FAILED' && !r.doubtful) / papers : null,
@@ -384,6 +399,13 @@ exports.updatePaymentStatus = async (req, res) => {
 
     if (!teacher) {
       return res.status(409).json({ error: 'التحويل ده تم اعتماده قبل كده' });
+    }
+
+    if (paymentKind(payment) === PAYMENT_KIND.PAPERS) {
+      return res.json({
+        message: await packMessage(teacher, payment.studentCount),
+        payment: await prisma.subscriptionPayment.findUnique({ where: { id } })
+      });
     }
 
     const limit = teacher.studentLimit || DEFAULT_STUDENT_LIMIT;

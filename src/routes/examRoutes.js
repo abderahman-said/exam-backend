@@ -3,7 +3,7 @@ const router = express.Router();
 const examController = require('../controllers/examController');
 const { askExamAssistant } = require('../controllers/assistantController');
 const { requireAuth, requireTeacher, requireActiveTeacher, requirePaidPlan } = require('../middlewares/auth');
-const { requireScanCapacity } = require('../middlewares/scanLimit');
+const { requireScanCapacity, requirePaperCapacity } = require('../middlewares/scanLimit');
 const { uploadImage } = require('../middlewares/upload');
 
 // مسارات الطالب وولي الأمر العامة (بدون تسجيل دخول)
@@ -31,7 +31,7 @@ router.post('/:id/omr-scan', requireActiveTeacher, requireScanCapacity, uploadIm
 router.get('/:id/paper-key', requireTeacher, examController.getPaperKey);
 router.patch('/:id/grading-rule', requireTeacher, examController.setGradingRule);
 router.post('/:id/grade-paper', requireActiveTeacher, examController.gradeKeyedPaper);
-router.post('/:id/papers', requireActiveTeacher, requireScanCapacity, examController.saveKeyedPaper);
+router.post('/:id/papers', requireActiveTeacher, requirePaperCapacity, examController.saveKeyedPaper);
 router.post('/:id/grade-pending', requireActiveTeacher, examController.gradePendingAnswers);
 router.post('/:id/attempts/:attemptId/reopen', requireAuth, examController.reopenAttempt);
 router.post('/:id/approve-suggested', requireAuth, examController.approveSuggestedGrades);

@@ -3,7 +3,9 @@ const prisma = require('../prisma');
 const { isMissingTable } = require('./platformConfig');
 const { startOfMonth } = require('./subscription');
 
-const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', ESSAY: 'ESSAY', EXTRACT: 'EXTRACT', ASSIST: 'ASSIST' };
+const AI_KIND = { OMR: 'OMR', CHAT: 'CHAT', EXPLAIN: 'EXPLAIN', GRADE: 'GRADE', ESSAY: 'ESSAY', PACK: 'PACK', EXTRACT: 'EXTRACT', ASSIST: 'ASSIST' };
+// اللي بيتخصم من رصيد المعلم: ESSAY من رصيد الشهر، وPACK من باقة ورق اشتراها
+const ESSAY_KINDS = [AI_KIND.ESSAY, AI_KIND.PACK];
 const STUDENT_KINDS = [AI_KIND.CHAT, AI_KIND.EXPLAIN];
 
 const storage = new AsyncLocalStorage();
@@ -40,7 +42,8 @@ async function trackEssays(usageIds, fn) {
         where: { id },
         data: {
           model: usage.model, inputTokens: share(usage.inputTokens, i), outputTokens: share(usage.outputTokens, i),
-          kind: results[i] && results[i].graded !== false ? AI_KIND.ESSAY : AI_KIND.GRADE
+          // اللي اتصحّح بيفضل على الرصيد اللي اتحجز منه
+          ...(results[i] && results[i].graded !== false ? {} : { kind: AI_KIND.GRADE })
         }
       })))
     ).catch(err => console.error('Essay usage log failed:', err.message));
@@ -80,4 +83,4 @@ async function remainingStudentAI(studentId, limit) {
   }
 }
 
-module.exports = { AI_KIND, trackAI, trackEssays, recordTokens, recordGemini, costEGP, remainingStudentAI };
+module.exports = { AI_KIND, ESSAY_KINDS, trackAI, trackEssays, recordTokens, recordGemini, costEGP, remainingStudentAI };

@@ -14,6 +14,8 @@ const DEFAULT_CONFIG = {
     { students: 200, price: 800, essays: 200 },
     { students: 400, price: 1400, essays: 400 }
   ],
+  // باقة ورق زيادة لتصحيح خط الإيد، فوق رصيد الشهر. السعر صفر = مش معروضة للبيع
+  paperPack: { papers: 100, price: 150 },
   // تجربة كل مميزات المدفوعة، بتبدأ مع التسجيل. بعدها الحساب بيرجع للمجانية الدايمة (0 يوم = مقفولة)
   trialDays: 14,
   trialStudents: 30,
@@ -121,6 +123,10 @@ const PARSERS = {
   whatsappNumber: parseWhatsapp('رقم واتساب الاشتراكات'),
   supportWhatsapp: parseWhatsapp('رقم واتساب الدعم'),
   plans: parsePlans,
+  paperPack: (v) => ({
+    papers: parseNumber('ورق الباقة الزيادة', 1, 10000, true)(v?.papers),
+    price: parseNumber('سعر باقة الورق', 0, 100000)(v?.price)
+  }),
   trialDays: parseNumber('أيام التجربة', 0, 90, true),
   trialStudents: parseNumber('طلاب التجربة', 1, 1000, true),
   trialEssays: parseNumber('مقالي التجربة', 0, 10000, true),
