@@ -107,6 +107,9 @@ function fitToInk(page, box) {
   const reach = { x: Math.max(width * 0.05, wide(area) * 0.3), y: Math.max(height * 0.035, tall(area) * 0.3) };
   const withinReach = (p) => p.left >= area.left - reach.x && p.right <= area.right + reach.x
     && p.top >= area.top - reach.y && p.bottom <= area.bottom + reach.y;
+  const shared = (from, to, start, end) => Math.max(0, Math.min(to, end) - Math.max(from, start) + 1);
+  const coversMost = (p) => shared(p.left, p.right, area.left, area.right) * shared(p.top, p.bottom, area.top, area.bottom)
+    > wide(area) * tall(area) * 0.6;
 
   const own = new Set();
   let cut = false;
@@ -116,14 +119,20 @@ function fitToInk(page, box) {
     const share = count / part.count;
     if (share < 0.5 && !(isDrawing(part) && share > 0.12)) continue;
     if (withinReach(part)) own.add(id);
-    else cut = true; // خط داخل في رسمة أو كلام تاني: الحدود هنا مش مضمونة
+    else {
+      cut = true; // خط داخل في رسمة أو كلام تاني: الحدود هنا مش مضمونة
+      // معظمه جوه المكان، أو محاوط المكان ومش أكبر منه بكتير: ده جسم الرسمة نفسها، والموديل ادّى مكان أضيق منها
+      if (share >= 0.5 || (coversMost(part) && wide(part) * tall(part) < wide(area) * tall(area) * 3)) own.add(id);
+    }
   }
-  if (own.size === 0) return null;
-  let rect = [...own].map(id => parts[id]).reduce(union);
+  if (own.size === 0 && !cut) return null;
+  let rect = [...own].map(id => parts[id]).reduce(union, cut ? area : parts[[...own][0]]);
 
   // حروف الرؤوس والأطوال اللي وقعت بره الحدود: قطع صغيرة لوحدها جنب الرسمة، مش سطر كلام
-  const near = height * 0.02;
-  const outside = parts.flatMap((p, id) => (p && !own.has(id) && !isFrame(p) && gap(p, rect) < width * 0.12 ? [{ ...p, id }] : []));
+  const near = height * 0.025;
+  // إطار حوالين السؤال كله بيلمس كل حاجة جواه، فمايتحسبش مع الحروف
+  const around = (p) => p.left < rect.left && p.right > rect.right && p.top < rect.top && p.bottom > rect.bottom;
+  const outside = parts.flatMap((p, id) => (p && !own.has(id) && !isFrame(p) && !around(p) && gap(p, rect) < width * 0.12 ? [{ ...p, id }] : []));
   const words = [];
   for (const part of outside) {
     const joined = words.filter(w => gap(w, part) <= width * 0.011);
