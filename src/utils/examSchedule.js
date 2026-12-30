@@ -43,6 +43,12 @@ function secondsLeft(attempt, exam, now = new Date()) {
   return Math.max(0, Math.floor((end - now) / 1000));
 }
 
+// الطالب جوه الامتحان دلوقتي: لسه ماسلّمش ووقته (ومهلة التسليم) ماخلصش.
+// محاولة اتسابت من غير تسليم بتبطّل تتحسب لوحدها أول ما وقتها يعدّي
+function isInProgress(attempt, exam, now = new Date()) {
+  return !attempt.isCompleted && secondsLeft(attempt, exam, new Date(now - SUBMIT_GRACE_MS)) > 0;
+}
+
 // null = من غير موعد. بيرمي خطأ برسالة للمدرس لو الموعد غلط
 function parseDeadline(value, now = new Date()) {
   if (!value) return null;
@@ -73,6 +79,7 @@ module.exports = {
   answersVisibility,
   minutesAllowed,
   secondsLeft,
+  isInProgress,
   parseDeadline,
   parseStart,
   formatDateTime

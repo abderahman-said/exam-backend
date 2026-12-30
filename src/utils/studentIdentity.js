@@ -45,9 +45,9 @@ async function findMemberships(student, include) {
 
 /**
  * محاولات الطالب، ومعاها الورق اللي اتصحّح من غير ما يتربط بحسابه.
- * memberships من findMemberships ومعاها group. attemptId: محاولة واحدة بس
+ * memberships من findMemberships ومعاها group. attemptId: محاولة واحدة بس. unfinished: اللي ماتسلّمتش بس
  */
-async function findOwnAttempts(student, memberships, { include, attemptId } = {}) {
+async function findOwnAttempts(student, memberships, { include, attemptId, unfinished } = {}) {
   const ids = memberships.map(m => m.id);
   const teacherIds = [...new Set(memberships.filter(m => m.status !== 'PENDING').map(m => m.group?.teacherId).filter(Boolean))];
   const name = student.name.trim();
@@ -68,6 +68,7 @@ async function findOwnAttempts(student, memberships, { include, attemptId } = {}
   const attempts = await prisma.examAttempt.findMany({
     where: {
       ...(attemptId ? { id: attemptId } : {}),
+      ...(unfinished ? { isCompleted: false } : {}),
       OR: [
         { studentId: { in: ids } },
         { studentId: null, parentPhone: { in: phonesOf(student) }, exam: { teacherId: { in: teacherIds } } },

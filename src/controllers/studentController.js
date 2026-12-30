@@ -1,6 +1,6 @@
 const prisma = require('../prisma');
 const { generalCodeWhere, ensureGeneralCode } = require('../utils/accessCodes');
-const { isEntryClosed, answersVisibility } = require('../utils/examSchedule');
+const { isEntryClosed, answersVisibility, isInProgress } = require('../utils/examSchedule');
 const { hasNoGrade, gradingState } = require('../utils/gradingState');
 const { findMemberships, findOwnAttempts } = require('../utils/studentIdentity');
 const { reviewItem } = require('../utils/answerReview');
@@ -49,6 +49,19 @@ async function checkStudentAI(studentId) {
     return { allowed: false, message: `خلّصت الـ ${aiMonthlyLimit} شرح المتاحين ليك الشهر ده. هيتجددوا أول الشهر الجاي.` };
   }
   return { allowed: true, remaining, teacherId: teacher?.id || null };
+}
+
+const EXAM_OPEN = 'مستر كَنترول مقفول وإنت جوه امتحان. سلّم الامتحان وارجع اسأله.';
+
+// الشرح والشات بيتقفلوا طول ما الطالب جوه امتحان، من أي جهاز أو تبويب
+async function isInsideExam(studentId) {
+  const student = await prisma.student.findUnique({ where: { id: studentId }, include: { group: true } });
+  if (!student) return false;
+  const open = await findOwnAttempts(student, await findMemberships(student, { group: true }), {
+    unfinished: true,
+    include: { exam: { select: { teacherId: true, durationMins: true, endsAt: true } } }
+  });
+  return open.some(attempt => isInProgress(attempt, attempt.exam));
 }
 
 // Rate limiting & quota map for student AI interactions (Tutor Chat & Explanations)
@@ -371,6 +384,8 @@ exports.getStudentDashboard = async (req, res) => {
 // شرح السؤال بالذكاء الاصطناعي (AI Tutor Explainer) - مدعوم بـ Google Gemini و OpenAI الحقيقي
 exports.aiExplainQuestion = async (req, res) => {
   try {
+    if (await isInsideExam(req.user.id)) return res.status(403).json({ error: EXAM_OPEN, examOpen: true });
+
     const quotaCheck = checkAndIncrementAIQuota(req.user?.id || req.ip, 35);
     if (!quotaCheck.allowed) {
       return res.status(429).json({ error: quotaCheck.message, remaining: quotaCheck.remaining });
@@ -511,6 +526,8 @@ exports.aiChat = async (req, res) => {
     const question = (typeof message === 'string' ? message.trim() : '') || (picture ? 'اشرحلي السؤال اللي في الصورة وحله.' : '');
     if (!question) return res.status(400).json({ error: 'اكتب سؤالك الأول.' });
     if (question.length > MAX_CHAT_MESSAGE) return res.status(400).json({ error: `السؤال طويل. اختصره لحد ${MAX_CHAT_MESSAGE} حرف، أو ابعت صورته.` });
+
+    if (await isInsideExam(req.user.id)) return res.status(403).json({ error: EXAM_OPEN, examOpen: true });
 
     const quotaCheck = checkAndIncrementAIQuota(req.user.id, 35);
     if (!quotaCheck.allowed) {
