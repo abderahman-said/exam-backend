@@ -7,6 +7,7 @@ const { requireTeacher } = require('../middlewares/auth');
 router.use(requireTeacher);
 
 router.get('/', subscriptionController.getTeacherSubscription);
+router.get('/paper-balance', subscriptionController.getPaperBalance);
 router.post('/trial', subscriptionController.startTrial);
 router.post('/pay', subscriptionController.submitPayment);
 router.get('/payments/:id/receipt', subscriptionController.getReceipt);

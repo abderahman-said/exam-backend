@@ -1,8 +1,8 @@
 const prisma = require('../prisma');
-const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, isOnTrial, canStartTrial, startTrial, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription } = require('../utils/subscription');
+const { DAY_MS, GRACE_DAYS, daysUntil, PAYMENT_KIND, countActiveStudents, isSubscriptionExpired, isOnFreePlan, isOnTrial, canStartTrial, startTrial, studentLimitOf, countPapersThisMonth, quotePlan, hasPaidSubscription, quotePaperPack, getSubscriptionState } = require('../utils/subscription');
 const { getPlatformConfig } = require('../utils/platformConfig');
 const { MIN_FEE, MAX_FEE, feeOf } = require('../utils/studentFee');
-const { getEssayQuota } = require('../utils/essayQuota');
+const { getPaperBalance } = require('../utils/essayQuota');
 const { badRequest, parseReceipt, parseMethod, cleanText, describeReceipts, sendReceipt, sendPaymentError } = require('../utils/receipts');
 
 // اللي بيظهر لأي زائر من غير تسجيل دخول: الأسعار ورقم الدعم
@@ -35,9 +35,9 @@ exports.getTeacherSubscription = async (req, res) => {
 
     const isExpired = isSubscriptionExpired(teacher);
     const isFree = isOnFreePlan(teacher);
-    const [hasPaid, essays, papersUsed, receipts] = await Promise.all([
+    const [hasPaid, { monthly: essays, packLeft }, papersUsed, receipts] = await Promise.all([
       hasPaidSubscription(teacherId),
-      getEssayQuota(teacherId, { teacher, config }),
+      getPaperBalance(teacherId, { teacher, config }),
       isFree ? countPapersThisMonth(teacherId) : null,
       describeReceipts('SUBSCRIPTION', payments)
     ]);
@@ -85,6 +85,8 @@ exports.getTeacherSubscription = async (req, res) => {
         freePapers: config.freePapers,
         papersUsed,
         essays: { limit: essays.limit, used: Math.min(essays.used, essays.limit), left: essays.left }, // تصحيح المقالي الشهر ده
+        paperPack: quotePaperPack(config), // باقة ورق زيادة. null: مش معروضة للبيع
+        packLeft, // باقي الورق اللي اشتراه قبل كده
         aiMonthlyLimit: isFree ? 0 : config.aiMonthlyLimit,
         status: teacher.subscriptionStatus, // "FREE", "TRIAL", "ACTIVE", "EXPIRED"
         expiresAt: teacher.subscriptionExpiresAt,
@@ -112,6 +114,24 @@ exports.getTeacherSubscription = async (req, res) => {
   }
 };
 
+// رصيد تصحيح الورق، لصفحة مصحح الورق. overLimit: طلابه أكتر من باقته، فالتصحيح نفسه مقفول
+exports.getPaperBalance = async (req, res) => {
+  try {
+    const [balance, config, state] = await Promise.all([
+      getPaperBalance(req.user.id), getPlatformConfig(), getSubscriptionState(req.user.id)
+    ]);
+    if (!state) return res.status(404).json({ error: 'المعلم غير موجود' });
+    const { limit, left, isFree, isTrial } = balance.monthly;
+    return res.json({
+      left: balance.left, packLeft: balance.packLeft, monthly: { limit, left, isFree, isTrial },
+      overLimit: state.overLimit, paperPack: quotePaperPack(config)
+    });
+  } catch (err) {
+    console.error('Paper balance error:', err);
+    return res.status(500).json({ error: 'الرصيد ماظهرش. جرّب تاني.' });
+  }
+};
+
 // بدء التجربة لحساب قديم على المجانية (الحسابات الجديدة بتبدأها مع التسجيل)
 exports.startTrial = async (req, res) => {
   try {
@@ -134,12 +154,14 @@ exports.submitPayment = async (req, res) => {
       throw badRequest('الاشتراك حالياً عن طريق واتساب. اختار الباقة وكلّمنا من صفحة «الاشتراك».', 409);
     }
 
-    const { planStudents, amount } = req.body || {};
+    const { planStudents, amount, paperPack } = req.body || {};
     const paymentMethod = parseMethod(req.body?.paymentMethod);
     const { image, hash } = parseReceipt(req.body?.receipt);
 
     const plan = config.plans.find(p => p.students === Number(planStudents));
-    if (!plan) throw badRequest('اختار باقة من الباقات المتاحة');
+    const pack = paperPack === true ? quotePaperPack(config) : null;
+    if (paperPack === true && !pack) throw badRequest('باقة الورق مش متاحة دلوقتي.', 409);
+    if (!plan && !pack) throw badRequest('اختار باقة من الباقات المتاحة');
 
     const { payment, quote } = await prisma.$transaction(async (tx) => {
       // قفل صف المعلم، علشان ضغطتين ورا بعض ما يبعتوش طلبين
@@ -148,7 +170,10 @@ exports.submitPayment = async (req, res) => {
       if (!teacher) throw badRequest('المعلم غير موجود', 404);
 
       const activeStudents = await countActiveStudents(teacher.id, tx);
-      if (plan.students < activeStudents) {
+      if (pack && activeStudents > studentLimitOf(teacher, config)) {
+        throw badRequest('عدد طلابك أكبر من باقتك، فالتصحيح مقفول. رقّي الباقة الأول، وبعدها زوّد ورق.', 409);
+      }
+      if (!pack && plan.students < activeStudents) {
         throw badRequest(`الباقة دي أصغر من عدد طلابك الحاليين (${activeStudents} طالب).`);
       }
 
@@ -162,7 +187,7 @@ exports.submitPayment = async (req, res) => {
       });
       if (today >= 5) throw badRequest('بعت إيصالات كتير النهارده. كلّم إدارة المنصة.', 429);
 
-      const quote = quotePlan(teacher, plan, config.plans, await hasPaidSubscription(teacher.id, tx));
+      const quote = pack || quotePlan(teacher, plan, config.plans, await hasPaidSubscription(teacher.id, tx));
       if (Number(amount) !== quote.amount) {
         throw badRequest(`المبلغ المطلوب بقى ${quote.amount} ج.م. حدّث الصفحة وراجع قبل ما تبعت.`, 409);
       }
@@ -183,7 +208,9 @@ exports.submitPayment = async (req, res) => {
     });
 
     return res.status(201).json({
-      message: `وصلنا إيصال ${quote.kind === PAYMENT_KIND.TOPUP ? 'ترقية الباقة' : 'الاشتراك'} (${quote.amount} ج.م). الباقة هتتفعّل أول ما نراجعه.`,
+      message: pack
+        ? `وصلنا إيصال باقة الورق (${quote.amount} ج.م). الورق هيتضاف لرصيدك أول ما نراجعه.`
+        : `وصلنا إيصال ${quote.kind === PAYMENT_KIND.TOPUP ? 'ترقية الباقة' : 'الاشتراك'} (${quote.amount} ج.م). الباقة هتتفعّل أول ما نراجعه.`,
       payment,
       pending: true
     });
