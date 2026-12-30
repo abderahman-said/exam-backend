@@ -15,7 +15,7 @@ const DEFAULT_CONFIG = {
     { students: 400, price: 1400, essays: 400 }
   ],
   // باقة ورق زيادة لتصحيح خط الإيد، فوق رصيد الشهر. السعر صفر = مش معروضة للبيع
-  paperPack: { papers: 100, price: 0 },
+  paperPack: { papers: 100, price: 150 },
   // تجربة كل مميزات المدفوعة، بتبدأ مع التسجيل. بعدها الحساب بيرجع للمجانية الدايمة (0 يوم = مقفولة)
   trialDays: 14,
   trialStudents: 30,
