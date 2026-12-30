@@ -140,4 +140,75 @@ async function askGemini({
   });
 }
 
-module.exports = { askGemini, textPart, imagePart, isConfigured, FIRST_LOOK, SECOND_LOOK, THIRD_LOOK };
+// أول كلمة لازم توصل في الوقت ده، وبعدها مايسكتش أكتر من كده
+const FIRST_TEXT_MS = 20 * 1000;
+const SILENCE_MS = 20 * 1000;
+const MAX_REPLY_TOKENS = 6000;
+
+async function streamModel(model, { system, contents, thinkingLevel, onText }, signal) {
+  const quiet = new AbortController();
+  let timer = setTimeout(() => quiet.abort(new Error('no reply in time')), FIRST_TEXT_MS);
+  let last = null; // عدد التوكنز بييجي مع كل حتة، وآخر واحدة فيها المجموع
+  let text = '';
+  try {
+    const res = await fetch(`${BASE_URL}/${model}:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY.trim() },
+      signal: signal ? AbortSignal.any([signal, quiet.signal]) : quiet.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [textPart(system)] },
+        contents,
+        generationConfig: { maxOutputTokens: MAX_REPLY_TOKENS, thinkingConfig: { thinkingLevel } }
+      })
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${(await res.text()).slice(0, 300)}`);
+
+    const decoder = new TextDecoder();
+    let pending = '';
+    const read = (line) => {
+      if (!line.startsWith('data:')) return;
+      const data = JSON.parse(line.slice(5));
+      if (data.usageMetadata) last = data;
+      const piece = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      if (!piece) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => quiet.abort(new Error('reply stopped halfway')), SILENCE_MS);
+      text += piece;
+      onText(piece);
+    };
+    for await (const chunk of res.body) {
+      const lines = (pending + decoder.decode(chunk, { stream: true })).split(/\r?\n/);
+      pending = lines.pop();
+      lines.forEach(read);
+    }
+    read(pending);
+    if (!text.trim()) throw new Error('empty reply');
+    return { text: text.trim(), model };
+  } finally {
+    clearTimeout(timer);
+    if (last) recordGemini(model, last);
+  }
+}
+
+/**
+ * رد كلام عادي بيوصل حتة حتة: onText(حتة). contents: المحادثة كلها بشكل Gemini.
+ * onStart: موديل جديد بدأ، فأي كلام وصل قبله من موديل وقع في النص مالوش لازمة
+ */
+async function streamGemini({ models = FIRST_LOOK, thinkingLevel = 'LOW', signal, onStart = () => {}, ...request }) {
+  if (!isConfigured()) throw new Error('GEMINI_API_KEY is missing');
+  let lastError;
+  for (const model of [...models.filter(m => !isResting(m)), ...models.filter(isResting)]) {
+    onStart();
+    try {
+      return await streamModel(model, { ...request, thinkingLevel }, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      rest(model, SLOW_REST_MS);
+      lastError = new Error(`Gemini (${model}) ${err.message}`);
+      console.warn(lastError.message);
+    }
+  }
+  throw lastError;
+}
+
+module.exports = { askGemini, streamGemini, textPart, imagePart, isConfigured, FIRST_LOOK, SECOND_LOOK, THIRD_LOOK };
